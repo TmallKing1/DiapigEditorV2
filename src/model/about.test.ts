@@ -9,8 +9,8 @@ import {
 } from "./about";
 
 describe("版本与更新检查", () => {
-  it("读取 package.json 注入的当前版本号 2.0.1", () => {
-    expect(APP_VERSION).toBe("2.0.1");
+  it("读取 package.json 注入的当前版本号 2.0.2", () => {
+    expect(APP_VERSION).toBe("2.0.2");
   });
 
   it("语义化版本比较", () => {

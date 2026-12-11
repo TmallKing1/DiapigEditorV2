@@ -1,5 +1,5 @@
 // 「关于」页的数据常量、版本号比较与 GitHub Release 解析。
-export const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "2.0.1";
+export const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "2.0.2";
 export const AUTHOR_URL = "https://space.bilibili.com/381671770";
 export const GUIDE_URL = "https://www.pigest.top/2026/11/20/diapig-v2-guide/";
 export const GITHUB_REPO = "TmallKing1/DiapigEditorV2";

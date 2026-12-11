@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "diapig-editor"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "fontdb",
  "image",
