@@ -15,6 +15,7 @@ use crate::fitter::Fitter;
 use crate::raster::{Cover, Shape, KIND_LINEAR, KIND_TRIANGLE};
 use crate::rng::{seed_for, Rng};
 use crate::soft::{SoftPyramid, QUAD};
+use crate::solve::Moments;
 use crate::target::js_round;
 
 /// 窗口前缀和每个像素位置 13 个数：Tr²，然后每个通道 Tr²B、Tr²B²、r·Tr、r·Tr·B；每一项都乘该像素的误差权重 ω。
@@ -32,19 +33,15 @@ struct Window {
 }
 
 impl Window {
-    /// 最优颜色写入 s.c，返回「有这个图元」相对「没有这个图元」的整图平方误差变化量。
+    /// 最优颜色（与可选最优不透明度）写入 s，返回「有这个图元」相对「没有这个图元」的整图平方误差变化量。
     /// 不覆盖任何像素或超出窗口时返回正无穷。只用于硬边图元。
-    /// 抗锯齿时覆盖率为 m 的一段：二次项（Tr²、Tr²B、Tr²B²）乘 m²，一次项（r·Tr、r·Tr·B）乘 m，solve 不变。
-    fn evaluate(&self, s: &mut Shape, cover: &mut Cover) -> f64 {
-        if !cover.compute(s, self.width, self.height, self.aa) {
+    fn evaluate(&self, s: &mut Shape, cover: &mut Cover, solve_color: bool, min_alpha: i32, solve_alpha: bool) -> f64 {
+        if !cover.compute_in_window(s, self.width, self.height, self.aa, self.y0, self.y1) {
             return f64::INFINITY;
         }
         let stride = (self.width + 1) * M;
         let mut sums = [0.0f64; M];
         for sp in &cover.spans {
-            if sp.y < self.y0 || sp.y > self.y1 {
-                return f64::INFINITY;
-            }
             let a = (sp.y - self.y0) * stride + sp.x1 * M;
             let b = (sp.y - self.y0) * stride + (sp.x2 + 1) * M;
             let (pa, pb) = (&self.prefix[a..a + M], &self.prefix[b..b + M]);
@@ -64,17 +61,13 @@ impl Window {
                 }
             }
         }
-        solve(&sums, s)
+        solve_sums(&sums, s, solve_color, min_alpha, solve_alpha)
     }
 
     /// 软边图元：加权和取自多级评估数据（见 soft.rs），窗口行范围以外的格子没有刷新，所以同样只接受
     /// 落在窗口里的候选。exact 为真时逐像素精确求和，否则按图元大小近似。
-    fn evaluate_soft(&self, pyramid: &SoftPyramid, s: &mut Shape, cover: &mut Cover, exact: bool) -> f64 {
-        cover.compute(s, self.width, self.height, false);
-        let Some((first, last)) = cover.rows() else {
-            return f64::INFINITY;
-        };
-        if first < self.y0 || last > self.y1 {
+    fn evaluate_soft(&self, pyramid: &SoftPyramid, s: &mut Shape, cover: &mut Cover, exact: bool, solve_color: bool, min_alpha: i32, solve_alpha: bool) -> f64 {
+        if !cover.compute_in_window(s, self.width, self.height, false, self.y0, self.y1) {
             return f64::INFINITY;
         }
         let (quad, lin) = pyramid.sums(s, &mut cover.lines, exact);
@@ -86,24 +79,77 @@ impl Window {
             sums[3 + c * 4] = lin[c];
             sums[4 + c * 4] = lin[3 + c];
         }
-        solve(&sums, s)
+        solve_sums(&sums, s, solve_color, min_alpha, solve_alpha)
     }
 }
 
-/// 由窗口内的和求最优颜色（写入 s.c）与误差变化量。
-fn solve(sums: &[f64; M], s: &mut Shape) -> f64 {
-    {
-        let al = s.a as f64 / 255.0;
-        let g = sums[0];
-        let mut delta = 0.0;
-        let mut color = 0u32;
+/// 不建前缀和/金字塔，直接沿图元覆盖像素计算窗口内精确矩和（用于跨类换类型探测）。
+#[allow(clippy::too_many_arguments)]
+fn evaluate_direct(
+    s: &mut Shape,
+    cover: &mut Cover,
+    w: usize,
+    h: usize,
+    y0: usize,
+    y1: usize,
+    aa: bool,
+    current: &[f64],
+    target: &[u8],
+    below: &[f64],
+    tr: &[f64],
+    opaque: &[u16],
+    omega: &[f64],
+    min_alpha: i32,
+    solve_alpha: bool,
+) -> f64 {
+    if !cover.compute_in_window(s, w, h, aa, y0, y1) {
+        return f64::INFINITY;
+    }
+    let mut sums = [0.0f64; M];
+    for (p, m) in cover.pixels(s, w) {
+        let g = if opaque[p] == 0 { tr[p] } else { 0.0 };
+        let wt = omega[p];
+        let wq = m * m * g * g * wt;
+        let wl = m * g * wt;
+        sums[0] += wq;
         for c in 0..3 {
-            let (gb, gbb, rg, rgb) = (sums[1 + c * 4], sums[2 + c * 4], sums[3 + c * 4], sums[4 + c * 4]);
-            // 完全被上面的图元挡住：颜色无所谓
-            let k = if g > 1e-12 { js_round((al * gb - rg) / (al * g)).clamp(0.0, 255.0) } else { 0.0 };
-            delta += al * al * (k * k * g - 2.0 * k * gb + gbb) + 2.0 * al * (k * rg - rgb);
-            color = (color << 8) | k as u32;
+            let b = below[p * 3 + c];
+            let r = current[p * 3 + c] - target[p * 3 + c] as f64;
+            let o = 1 + c * 4;
+            sums[o] += wq * b;
+            sums[o + 1] += wq * b * b;
+            sums[o + 2] += wl * r;
+            sums[o + 3] += wl * r * b;
         }
+    }
+    solve_sums(&sums, s, true, min_alpha, solve_alpha)
+}
+
+/// 由窗口内的和求最优颜色（与可选最优不透明度）及误差变化量。
+fn solve_sums(sums: &[f64; M], s: &mut Shape, solve_color: bool, min_alpha: i32, solve_alpha: bool) -> f64 {
+    let m = Moments {
+        q0: sums[0],
+        q1: [sums[1], sums[5], sums[9]],
+        q2: [sums[2], sums[6], sums[10]],
+        l1: [sums[3], sums[7], sums[11]],
+        l2: [sums[4], sums[8], sums[12]],
+        q_extra: 0.0,
+        l_extra: 0.0,
+        spill: 0.0,
+    };
+    if !solve_color {
+        return m.eval_fixed(s.a, s.c);
+    }
+    if m.q0 <= 1e-12 {
+        return 0.0;
+    }
+    if solve_alpha {
+        let (best_a, color, delta) = m.solve_best(min_alpha, s.a);
+        s.a = best_a;
+        s.c = color;
+        delta
+    } else {
+        let (color, delta) = m.eval_at(s.a);
         s.c = color;
         delta
     }
@@ -193,7 +239,6 @@ impl Fitter {
         // 软边图元的评估数据：这一轮里有软边图元才分配
         // 换类型：可用类型里的每一种都可以接替当前图元，所以硬边、软边两套数据可能都要
         let kinds = self.kinds().to_vec();
-        let any_hard = kinds.iter().any(|k| *k <= 3);
         let any_soft = kinds.iter().any(|k| *k >= 4);
         let mut pyramid = (any_soft || shapes.iter().any(|s| s.k >= 4)).then(|| SoftPyramid::new(w, h));
         let mut gains = Vec::with_capacity(shapes.len());
@@ -233,12 +278,43 @@ impl Fitter {
                 window.y0 = first.saturating_sub(margin);
                 window.y1 = (last + margin).min(h - 1);
                 let rows = window.y1 - window.y0 + 1;
-                let (y0, current, target, below_ref, tr_ref, opaque_ref, omega) = (window.y0, &self.current, &self.target, &below, &tr, &opaque, &self.omega);
-                let need_hard = old.k < 4 || any_hard;
-                let need_soft = old.k >= 4 || any_soft;
-                if let Some(pyramid) = pyramid.as_mut().filter(|_| need_soft) {
-                    let (a0, a1) = pyramid.aligned(window.y0, window.y1);
-                    pyramid.refresh(a0, a1, |p, cell| {
+                let (y0, y1, current, target, below_ref, tr_ref, opaque_ref, omega) = (window.y0, window.y1, &self.current, &self.target, &below, &tr, &opaque, &self.omega);
+                let opt_alpha = self.fixed_alpha == 0;
+                let min_alpha = self.min_alpha;
+                let mut has_hard = false;
+                let mut has_soft = false;
+
+                let build_hard = |win: &mut Window| {
+                    win.prefix.clear();
+                    win.prefix.resize(rows * stride, 0.0);
+                    let fill = |(row, out): (usize, &mut [f64])| {
+                        let y = y0 + row;
+                        for x in 0..w {
+                            let p = y * w + x;
+                            let g = if opaque_ref[p] == 0 { tr_ref[p] } else { 0.0 };
+                            let wt = omega[p];
+                            let (prev, next) = out[x * M..(x + 2) * M].split_at_mut(M);
+                            next[0] = prev[0] + g * g * wt;
+                            for c in 0..3 {
+                                let b = below_ref[p * 3 + c];
+                                let r = current[p * 3 + c] - target[p * 3 + c] as f64;
+                                let o = 1 + c * 4;
+                                next[o] = prev[o] + g * g * b * wt;
+                                next[o + 1] = prev[o + 1] + g * g * b * b * wt;
+                                next[o + 2] = prev[o + 2] + r * g * wt;
+                                next[o + 3] = prev[o + 3] + r * g * b * wt;
+                            }
+                        }
+                    };
+                    match pool {
+                        Some(pool) if rows * w >= 16384 => pool.install(|| win.prefix.par_chunks_mut(stride).enumerate().for_each(fill)),
+                        _ => win.prefix.chunks_mut(stride).enumerate().for_each(fill),
+                    }
+                };
+
+                let build_soft = |pyr: &mut SoftPyramid| {
+                    let (a0, a1) = pyr.aligned(y0, y1);
+                    pyr.refresh_region(0, w - 1, a0, a1, pool, |p, cell| {
                         let g = if opaque_ref[p] == 0 { tr_ref[p] } else { 0.0 };
                         let wt = omega[p];
                         cell[0] = g * g * wt;
@@ -251,53 +327,44 @@ impl Fitter {
                             cell[QUAD + 3 + c] = r * g * b * wt;
                         }
                     });
-                }
-                if need_hard {
-                    window.prefix.clear();
-                    window.prefix.resize(rows * stride, 0.0);
-                }
-                let fill = |(row, out): (usize, &mut [f64])| {
-                    let y = y0 + row;
-                    for x in 0..w {
-                        let p = y * w + x;
-                        let g = if opaque_ref[p] == 0 { tr_ref[p] } else { 0.0 };
-                        let wt = omega[p];
-                        let (prev, next) = out[x * M..(x + 2) * M].split_at_mut(M);
-                        next[0] = prev[0] + g * g * wt;
-                        for c in 0..3 {
-                            let b = below_ref[p * 3 + c];
-                            let r = current[p * 3 + c] - target[p * 3 + c] as f64;
-                            let o = 1 + c * 4;
-                            next[o] = prev[o] + g * g * b * wt;
-                            next[o + 1] = prev[o + 1] + g * g * b * b * wt;
-                            next[o + 2] = prev[o + 2] + r * g * wt;
-                            next[o + 3] = prev[o + 3] + r * g * b * wt;
-                        }
-                    }
-                };
-                if need_hard {
-                    match pool {
-                        Some(pool) if rows * w >= 16384 => pool.install(|| window.prefix.par_chunks_mut(stride).enumerate().for_each(fill)),
-                        _ => window.prefix.chunks_mut(stride).enumerate().for_each(fill),
-                    }
-                }
-                let win = &window;
-                let pyramid_ref = pyramid.as_ref();
-                // 软边候选在爬山时用近似值（exact = false），起点和每个线程的结果用精确值
-                let eval = |s: &mut Shape, lines: &mut Cover, exact: bool| match pyramid_ref {
-                    Some(pyramid) if s.k >= 4 => win.evaluate_soft(pyramid, s, lines, exact),
-                    _ => win.evaluate(s, lines),
                 };
 
-                // 起点：几何不变，颜色按当前上下文重算（颜色联合求解的一步）
-                let mut start = old;
-                start.delta = eval(&mut start, &mut lines, true);
-                if !start.delta.is_finite() {
-                    start = old;
-                    start.delta = 0.0;
+                // 按需只构建原图元所属大类的评估结构；跨大类换类型先走轻量直算探测
+                if old.k >= 4 {
+                    if let Some(pyr) = pyramid.as_mut() {
+                        build_soft(pyr);
+                        has_soft = true;
+                    }
+                } else {
+                    build_hard(&mut window);
+                    has_hard = true;
                 }
-                // 换类型：同样的位置、尺寸和角度换成别的可用类型，取最好的一种。它至少要拿到原类型九成的收益，
-                // 才分一半线程从它出发爬山；不然全部线程仍从原类型出发。
+
+                // 起点：先用原 (a, c) 算保底基准，再尝试按当前上下文重算 (a, c)
+                best.delta = if old.k >= 4 {
+                    window.evaluate_soft(pyramid.as_ref().unwrap(), &mut best, &mut lines, true, false, min_alpha, false)
+                } else {
+                    window.evaluate(&mut best, &mut lines, false, min_alpha, false)
+                };
+                if !best.delta.is_finite() {
+                    best = old;
+                    best.delta = 0.0;
+                }
+                let mut start = old;
+                start.delta = if old.k >= 4 {
+                    window.evaluate_soft(pyramid.as_ref().unwrap(), &mut start, &mut lines, true, true, min_alpha, opt_alpha)
+                } else {
+                    window.evaluate(&mut start, &mut lines, true, min_alpha, opt_alpha)
+                };
+                if !start.delta.is_finite() {
+                    start = best;
+                } else if start.delta > best.delta {
+                    start = best;
+                } else {
+                    best = start;
+                }
+
+                // 换类型：同大类复用已建好的窗口/金字塔，跨大类直接沿覆盖像素精确探测
                 let mut alt: Option<Shape> = None;
                 for &k in &kinds {
                     if k == old.k {
@@ -308,14 +375,45 @@ impl Fitter {
                     if k != KIND_TRIANGLE && k != KIND_LINEAR {
                         v.r = v.r.rem_euclid(180);
                     }
-                    v.delta = eval(&mut v, &mut lines, true);
+                    v.delta = if k >= 4 {
+                        if has_soft {
+                            window.evaluate_soft(pyramid.as_ref().unwrap(), &mut v, &mut lines, true, true, min_alpha, opt_alpha)
+                        } else {
+                            evaluate_direct(&mut v, &mut lines, w, h, window.y0, window.y1, false, current, target, below_ref, tr_ref, opaque_ref, omega, min_alpha, opt_alpha)
+                        }
+                    } else if has_hard {
+                        window.evaluate(&mut v, &mut lines, true, min_alpha, opt_alpha)
+                    } else {
+                        evaluate_direct(&mut v, &mut lines, w, h, window.y0, window.y1, aa, current, target, below_ref, tr_ref, opaque_ref, omega, min_alpha, opt_alpha)
+                    };
                     if v.delta.is_finite() && alt.map_or(true, |a| v.delta < a.delta) {
                         alt = Some(v);
                     }
                 }
                 let alt = alt.filter(|a| a.delta < 0.9 * start.delta);
+                if let Some(a) = alt {
+                    if a.delta < best.delta {
+                        best = a;
+                    }
+                    if a.k >= 4 && !has_soft {
+                        if let Some(pyr) = pyramid.as_mut() {
+                            build_soft(pyr);
+                        }
+                    } else if a.k < 4 && !has_hard {
+                        build_hard(&mut window);
+                    }
+                }
+
+                let win = &window;
+                let pyramid_ref = pyramid.as_ref();
+                let eval = |s: &mut Shape, lines: &mut Cover, exact: bool| match pyramid_ref {
+                    Some(pyramid) if s.k >= 4 => win.evaluate_soft(pyramid, s, lines, exact, true, min_alpha, opt_alpha),
+                    _ => win.evaluate(s, lines, true, min_alpha, opt_alpha),
+                };
+
                 let single = thread_lines.len() <= 1;
                 let shared: &Fitter = self;
+                let age_denom = age.max(1) as f64;
                 let climb = |(j, scratch): (usize, &mut Cover)| {
                     let mut rng = Rng::new(seed_for(seed, i as u32, j as u32));
                     let mut state = match alt {
@@ -328,7 +426,11 @@ impl Fitter {
                     }
                     let mut fails = 0;
                     while fails < age && !stopped() {
-                        let mut m = shared.mutate(&state, &mut rng);
+                        let mut m = shared.mutate_guided(&state, &mut rng, fails as f64 / age_denom, true);
+                        if (m.x, m.y, m.w, m.h, m.r) == (state.x, state.y, state.w, state.h, state.r) {
+                            fails += 1;
+                            continue;
+                        }
                         m.delta = eval(&mut m, scratch, false);
                         if m.delta < state.delta {
                             state = m;
@@ -346,12 +448,6 @@ impl Fitter {
                     Some(pool) if threads > 1 => pool.install(|| thread_lines.par_iter_mut().enumerate().map(climb).collect()),
                     _ => thread_lines.iter_mut().enumerate().map(climb).collect(),
                 };
-                best = start;
-                if let Some(a) = alt {
-                    if a.delta < best.delta {
-                        best = a;
-                    }
-                }
                 for r in &results {
                     if r.delta < best.delta {
                         best = *r;

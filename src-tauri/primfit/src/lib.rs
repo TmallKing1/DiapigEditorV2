@@ -19,6 +19,7 @@ mod refine;
 mod refine_alpha;
 mod rng;
 mod soft;
+mod solve;
 mod target;
 
 pub use fitter::{Budget, FitOptions, Fitter, Scratch, BUDGET_FAST, BUDGET_FINE, BUDGET_NORMAL};

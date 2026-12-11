@@ -12,7 +12,7 @@ use crate::fitter::Fitter;
 use crate::raster::{Cover, Shape, KIND_LINEAR, KIND_TRIANGLE};
 use crate::rng::{seed_for, Rng};
 use crate::soft::{SoftPyramid, QUAD};
-use crate::target::js_round;
+use crate::solve::Moments;
 
 // Tr²; (Tr²B, Tr²B², rRGB*Tr, rRGB*Tr*B) for each RGB channel;
 // rA*Tr*(255-BA); Tr²*(255-BA)².
@@ -43,16 +43,16 @@ impl Window {
         s: &mut Shape,
         cover: &mut Cover,
         solve_color: bool,
+        min_alpha: i32,
+        solve_alpha: bool,
     ) -> f64 {
-        let Some((first, last)) = cover.compute(s, self.width, self.height, self.aa).then(|| cover.rows()).flatten() else {
+        let is_soft = soft.is_some() && s.k >= 4;
+        if !cover.compute_in_window(s, self.width, self.height, if is_soft { false } else { self.aa }, self.y0, self.y1) {
             return f64::INFINITY;
-        };
+        }
         let stride = (self.width + 1) * M;
         let mut sums = [0.0; M];
         if let Some((pyramid, exact)) = soft.filter(|_| s.k >= 4) {
-            if first < self.y0 || last > self.y1 {
-                return f64::INFINITY;
-            }
             let (quad, lin) = pyramid.sums(s, &mut cover.lines, exact);
             sums[0] = quad[0];
             for c in 0..3 {
@@ -65,57 +65,108 @@ impl Window {
             sums[14] = quad[7];
         } else {
             for sp in &cover.spans {
-                if sp.y < self.y0 || sp.y > self.y1 {
-                    return f64::INFINITY;
-                }
                 let base = (sp.y - self.y0) * stride;
                 let a = base + sp.x1 * M;
                 let b = base + (sp.x2 + 1) * M;
+                let (pa, pb) = (&self.prefix[a..a + M], &self.prefix[b..b + M]);
                 if sp.m == 1.0 {
-                    for (j, sum) in sums.iter_mut().enumerate() {
-                        *sum += self.prefix[b + j] - self.prefix[a + j];
+                    for j in 0..M {
+                        sums[j] += pb[j] - pa[j];
                     }
                 } else {
                     // Area coverage m: quadratic moments (0, Tr²B, Tr²B², 14) scale
                     // by m², residual moments (rTr, rTrB, 13) by m.
                     let (m, m2) = (sp.m, sp.m * sp.m);
-                    for (j, sum) in sums.iter_mut().enumerate() {
-                        let linear = j == 13 || (j >= 1 && j <= 12 && (j - 1) % 4 >= 2);
-                        *sum += if linear { m } else { m2 } * (self.prefix[b + j] - self.prefix[a + j]);
+                    sums[0] += m2 * (pb[0] - pa[0]);
+                    for c in 0..3 {
+                        let o = 1 + c * 4;
+                        sums[o] += m2 * (pb[o] - pa[o]);
+                        sums[o + 1] += m2 * (pb[o + 1] - pa[o + 1]);
+                        sums[o + 2] += m * (pb[o + 2] - pa[o + 2]);
+                        sums[o + 3] += m * (pb[o + 3] - pa[o + 3]);
                     }
+                    sums[13] += m * (pb[13] - pa[13]);
+                    sums[14] += m2 * (pb[14] - pa[14]);
                 }
             }
         }
+        solve_alpha_sums(&sums, s, solve_color, min_alpha, solve_alpha)
+    }
+}
 
-        let al = s.a as f64 / 255.0;
-        if al == 0.0 {
-            return 0.0;
-        }
-        let g = sums[0];
-        let old_color = rgb(s.c);
-        let mut color = 0;
-        let mut delta = al * (2.0 * sums[13] + al * sums[14]);
+#[allow(clippy::too_many_arguments)]
+fn evaluate_alpha_direct(
+    s: &mut Shape,
+    cover: &mut Cover,
+    w: usize,
+    h: usize,
+    y0: usize,
+    y1: usize,
+    aa: bool,
+    current: &[f64],
+    current_alpha: &[f64],
+    target: &[u8],
+    target_alpha: &[u8],
+    below: &[f64],
+    below_alpha: &[f64],
+    tr: &[f64],
+    opaque: &[usize],
+    omega: &[f64],
+    min_alpha: i32,
+    solve_alpha: bool,
+) -> f64 {
+    if !cover.compute_in_window(s, w, h, aa, y0, y1) {
+        return f64::INFINITY;
+    }
+    let mut sums = [0.0f64; M];
+    for (p, m) in cover.pixels(s, w) {
+        let g = if opaque[p] == 0 { tr[p] } else { 0.0 };
+        let wt = omega[p];
+        let wq = m * m * g * g * wt;
+        let wl = m * g * wt;
+        sums[0] += wq;
         for c in 0..3 {
+            let b = below[p * 3 + c];
+            let r = current[p * 3 + c] - target[p * 3 + c] as f64;
             let o = 1 + c * 4;
-            let (gb, gbb, rg, rgb) = (sums[o], sums[o + 1], sums[o + 2], sums[o + 3]);
-            // Divide by g first, rather than al*g (which can underflow).
-            // A hidden shape keeps its color; there is no arbitrary Tr cutoff.
-            let k = if solve_color && g > 0.0 {
-                js_round(gb / g - (rg / g) / al).clamp(0.0, 255.0)
-            } else {
-                old_color[c]
-            };
-            delta += al * al * k.mul_add(k * g - 2.0 * gb, gbb) + 2.0 * al * k.mul_add(rg, -rgb);
-            color = (color << 8) | k as u32;
+            sums[o] += wq * b;
+            sums[o + 1] += wq * b * b;
+            sums[o + 2] += wl * r;
+            sums[o + 3] += wl * r * b;
         }
-        if solve_color {
-            s.c = color;
-        }
-        if delta.is_finite() {
-            delta
-        } else {
-            f64::INFINITY
-        }
+        let remaining = 255.0 - below_alpha[p];
+        sums[13] += (current_alpha[p] - target_alpha[p] as f64) * wl * remaining;
+        sums[14] += wq * remaining * remaining;
+    }
+    solve_alpha_sums(&sums, s, true, min_alpha, solve_alpha)
+}
+
+fn solve_alpha_sums(sums: &[f64; M], s: &mut Shape, solve_color: bool, min_alpha: i32, solve_alpha: bool) -> f64 {
+    let m = Moments {
+        q0: sums[0],
+        q1: [sums[1], sums[5], sums[9]],
+        q2: [sums[2], sums[6], sums[10]],
+        l1: [sums[3], sums[7], sums[11]],
+        l2: [sums[4], sums[8], sums[12]],
+        q_extra: sums[14],
+        l_extra: sums[13],
+        spill: 0.0,
+    };
+    if !solve_color {
+        return m.eval_fixed(s.a, s.c);
+    }
+    if m.q0 <= 1e-12 {
+        return 0.0;
+    }
+    if solve_alpha {
+        let (best_a, color, delta) = m.solve_best(min_alpha, s.a);
+        s.a = best_a;
+        s.c = color;
+        delta
+    } else {
+        let (color, delta) = m.eval_at(s.a);
+        s.c = color;
+        delta
     }
 }
 
@@ -226,7 +277,6 @@ impl Fitter {
         // Kind switching: any enabled kind may take over a layer, so both the
         // hard (prefix) and the soft (pyramid) data may be needed per layer.
         let kinds = self.kinds().to_vec();
-        let any_hard = kinds.iter().any(|k| *k <= 3);
         let any_soft = kinds.iter().any(|k| *k >= 4);
         let mut gains = Vec::with_capacity(shapes.len());
         let complete = (|| {
@@ -308,105 +358,107 @@ impl Fitter {
 
                 let mut best = old;
                 let mut gain = 0.0;
-                let need_hard = old.k < 4 || any_hard;
-                let need_soft = old.k >= 4 || any_soft;
                 if let Some((first, last)) = old_rows {
                     window.y0 = first.saturating_sub(margin);
                     window.y1 = last.saturating_add(margin).min(h - 1);
                     let rows = window.y1 - window.y0 + 1;
-                    window.prefix.clear();
-                    window.prefix.resize(rows * stride, 0.0);
                     let target_alpha = self
                         .target_alpha
                         .as_ref()
                         .expect("transparent target alpha");
                     let (current, current_alpha, target, omega) =
                         (&self.current, &self.current_alpha, &self.target, &self.omega);
-                    let y0 = window.y0;
-                    let fill = |(row, out): (usize, &mut [f64])| {
-                        if stopped() {
-                            return;
-                        }
-                        let y = y0 + row;
-                        for x in 0..w {
-                            let p = y * w + x;
-                            let g = if opaque[p] == 0 { tr[p] } else { 0.0 };
-                            let g2 = g * g;
-                            // 每一项乘该像素的误差权重 ω
-                            let wt = omega[p];
-                            let (prev, next) = out[x * M..(x + 2) * M].split_at_mut(M);
-                            next[0] = prev[0] + g2 * wt;
-                            for c in 0..3 {
-                                let b = below[p * 3 + c];
-                                let r = current[p * 3 + c] - target[p * 3 + c] as f64;
-                                let o = 1 + c * 4;
-                                next[o] = prev[o] + g2 * b * wt;
-                                next[o + 1] = prev[o + 1] + g2 * b * b * wt;
-                                next[o + 2] = prev[o + 2] + r * g * wt;
-                                next[o + 3] = prev[o + 3] + r * g * b * wt;
+                    let (y0, y1) = (window.y0, window.y1);
+                    let opt_alpha = self.fixed_alpha == 0;
+                    let min_alpha = self.min_alpha;
+                    let mut has_hard = false;
+                    let mut has_soft = false;
+
+                    let build_hard = |win: &mut Window| {
+                        win.prefix.clear();
+                        win.prefix.resize(rows * stride, 0.0);
+                        let fill = |(row, out): (usize, &mut [f64])| {
+                            if stopped() {
+                                return;
                             }
-                            let remaining = 255.0 - below_alpha[p];
-                            next[13] = prev[13]
-                                + (current_alpha[p] - target_alpha[p] as f64) * g * remaining * wt;
-                            next[14] = prev[14] + g2 * remaining * remaining * wt;
-                        }
-                    };
-                    {
-                        if let Some(pyramid) = pyramid.as_mut().filter(|_| need_soft) {
-                            let (a0, a1) = pyramid.aligned(window.y0, window.y1);
-                            pyramid.refresh(a0, a1, |p, cell| {
+                            let y = y0 + row;
+                            for x in 0..w {
+                                let p = y * w + x;
                                 let g = if opaque[p] == 0 { tr[p] } else { 0.0 };
                                 let g2 = g * g;
                                 let wt = omega[p];
-                                cell[0] = g2 * wt;
+                                let (prev, next) = out[x * M..(x + 2) * M].split_at_mut(M);
+                                next[0] = prev[0] + g2 * wt;
                                 for c in 0..3 {
                                     let b = below[p * 3 + c];
                                     let r = current[p * 3 + c] - target[p * 3 + c] as f64;
-                                    cell[1 + c] = g2 * b * wt;
-                                    cell[4 + c] = g2 * b * b * wt;
-                                    cell[QUAD + c] = r * g * wt;
-                                    cell[QUAD + 3 + c] = r * g * b * wt;
+                                    let o = 1 + c * 4;
+                                    next[o] = prev[o] + g2 * b * wt;
+                                    next[o + 1] = prev[o + 1] + g2 * b * b * wt;
+                                    next[o + 2] = prev[o + 2] + r * g * wt;
+                                    next[o + 3] = prev[o + 3] + r * g * b * wt;
                                 }
                                 let remaining = 255.0 - below_alpha[p];
-                                cell[7] = g2 * remaining * remaining * wt;
-                                cell[QUAD + 6] =
-                                    (current_alpha[p] - target_alpha[p] as f64) * g * remaining * wt;
-                            });
-                        }
-                        if need_hard {
-                            match pool {
-                                Some(pool) if rows * w >= 16384 => pool.install(|| {
-                                    window
-                                        .prefix
-                                        .par_chunks_mut(stride)
-                                        .enumerate()
-                                        .for_each(fill)
-                                }),
-                                _ => window.prefix.chunks_mut(stride).enumerate().for_each(fill),
+                                next[13] = prev[13]
+                                    + (current_alpha[p] - target_alpha[p] as f64) * g * remaining * wt;
+                                next[14] = prev[14] + g2 * remaining * remaining * wt;
                             }
+                        };
+                        match pool {
+                            Some(pool) if rows * w >= 16384 => pool.install(|| {
+                                win.prefix.par_chunks_mut(stride).enumerate().for_each(fill)
+                            }),
+                            _ => win.prefix.chunks_mut(stride).enumerate().for_each(fill),
                         }
+                    };
+
+                    let build_soft = |pyr: &mut SoftPyramid| {
+                        let (a0, a1) = pyr.aligned(y0, y1);
+                        pyr.refresh_region(0, w - 1, a0, a1, pool, |p, cell| {
+                            let g = if opaque[p] == 0 { tr[p] } else { 0.0 };
+                            let g2 = g * g;
+                            let wt = omega[p];
+                            cell[0] = g2 * wt;
+                            for c in 0..3 {
+                                let b = below[p * 3 + c];
+                                let r = current[p * 3 + c] - target[p * 3 + c] as f64;
+                                cell[1 + c] = g2 * b * wt;
+                                cell[4 + c] = g2 * b * b * wt;
+                                cell[QUAD + c] = r * g * wt;
+                                cell[QUAD + 3 + c] = r * g * b * wt;
+                            }
+                            let remaining = 255.0 - below_alpha[p];
+                            cell[7] = g2 * remaining * remaining * wt;
+                            cell[QUAD + 6] =
+                                (current_alpha[p] - target_alpha[p] as f64) * g * remaining * wt;
+                        });
+                    };
+
+                    if old.k >= 4 {
+                        if let Some(pyr) = pyramid.as_mut() {
+                            build_soft(pyr);
+                            has_soft = true;
+                        }
+                    } else {
+                        build_hard(&mut window);
+                        has_hard = true;
                     }
                     if stopped() {
                         return false;
                     }
-                    // Soft candidates climb on approximate sums; the start and
-                    // each thread's result are evaluated exactly.
-                    let soft = pyramid.as_ref();
-                    let (soft_exact, soft_fast) = (soft.map(|p| (p, true)), soft.map(|p| (p, false)));
 
-                    // Keep the unchanged old color explicitly, even if moment
-                    // roundoff makes the newly solved, rounded color worse.
-                    best.delta = window.evaluate(soft_exact, &mut best, &mut lines, false);
+                    // Keep the unchanged old color & alpha explicitly as baseline.
+                    let soft_exact_init = pyramid.as_ref().filter(|_| has_soft).map(|p| (p, true));
+                    best.delta = window.evaluate(soft_exact_init, &mut best, &mut lines, false, min_alpha, false);
                     let old_delta = best.delta;
                     let mut start = old;
-                    start.delta = window.evaluate(soft_exact, &mut start, &mut lines, true);
+                    start.delta = window.evaluate(soft_exact_init, &mut start, &mut lines, true, min_alpha, opt_alpha);
                     if start.delta < best.delta {
                         best = start;
                     }
                     let start = best;
-                    // Kind switching: the same placement as every other enabled
-                    // kind; the best one gets half of the threads if it keeps at
-                    // least 90% of the original kind's gain.
+
+                    // Kind switching: reuse built structure for same category, direct pixel scan for cross-category probe.
                     let mut alt: Option<Shape> = None;
                     for &k in &kinds {
                         if k == old.k {
@@ -417,7 +469,25 @@ impl Fitter {
                         if k != KIND_TRIANGLE && k != KIND_LINEAR {
                             v.r = v.r.rem_euclid(180);
                         }
-                        v.delta = window.evaluate(soft_exact, &mut v, &mut lines, true);
+                        v.delta = if k >= 4 {
+                            if has_soft {
+                                window.evaluate(pyramid.as_ref().map(|p| (p, true)), &mut v, &mut lines, true, min_alpha, opt_alpha)
+                            } else {
+                                evaluate_alpha_direct(
+                                    &mut v, &mut lines, w, h, window.y0, window.y1, false,
+                                    current, current_alpha, target, target_alpha, &below, &below_alpha, &tr, &opaque, omega,
+                                    min_alpha, opt_alpha,
+                                )
+                            }
+                        } else if has_hard {
+                            window.evaluate(None, &mut v, &mut lines, true, min_alpha, opt_alpha)
+                        } else {
+                            evaluate_alpha_direct(
+                                &mut v, &mut lines, w, h, window.y0, window.y1, aa,
+                                current, current_alpha, target, target_alpha, &below, &below_alpha, &tr, &opaque, omega,
+                                min_alpha, opt_alpha,
+                            )
+                        };
                         if v.delta.is_finite() && alt.map_or(true, |a| v.delta < a.delta) {
                             alt = Some(v);
                         }
@@ -427,23 +497,40 @@ impl Fitter {
                         if a.delta < best.delta {
                             best = a;
                         }
+                        if a.k >= 4 && !has_soft {
+                            if let Some(pyr) = pyramid.as_mut() {
+                                build_soft(pyr);
+                            }
+                        } else if a.k < 4 && !has_hard {
+                            build_hard(&mut window);
+                        }
                     }
+
+                    let soft = pyramid.as_ref();
+                    let (soft_exact, soft_fast) = (soft.map(|p| (p, true)), soft.map(|p| (p, false)));
                     let single = threads <= 1;
                     let shared: &Fitter = self;
                     let win = &window;
+                    let age_denom = age.max(1) as f64;
                     let climb = |(j, scratch): (usize, &mut Cover)| {
                         let mut rng = Rng::new(seed_for(seed, i as u32, j as u32));
                         let mut state = match alt {
                             Some(a) if j % 2 == 1 || (single && a.delta < start.delta) => a,
                             _ => start,
                         };
-                        if soft_fast.is_some() {
-                            state.delta = win.evaluate(soft_fast, &mut state, scratch, false);
+                        if state.k >= 4 && soft_fast.is_some() {
+                            state.delta = win.evaluate(soft_fast, &mut state, scratch, false, min_alpha, false);
                         }
                         let mut fails = 0;
                         while fails < age && !stopped() {
-                            let mut candidate = shared.mutate(&state, &mut rng);
-                            candidate.delta = win.evaluate(soft_fast, &mut candidate, scratch, true);
+                            let mut candidate = shared.mutate_guided(&state, &mut rng, fails as f64 / age_denom, true);
+                            if (candidate.x, candidate.y, candidate.w, candidate.h, candidate.r)
+                                == (state.x, state.y, state.w, state.h, state.r)
+                            {
+                                fails += 1;
+                                continue;
+                            }
+                            candidate.delta = win.evaluate(soft_fast, &mut candidate, scratch, true, min_alpha, opt_alpha);
                             if candidate.delta < state.delta {
                                 state = candidate;
                                 fails = 0;
@@ -451,8 +538,8 @@ impl Fitter {
                                 fails += 1;
                             }
                         }
-                        if soft_exact.is_some() {
-                            state.delta = win.evaluate(soft_exact, &mut state, scratch, false);
+                        if state.k >= 4 && soft_exact.is_some() {
+                            state.delta = win.evaluate(soft_exact, &mut state, scratch, true, min_alpha, opt_alpha);
                         }
                         state
                     };

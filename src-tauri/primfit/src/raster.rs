@@ -75,12 +75,17 @@ pub fn rasterize(s: &Shape, width: usize, height: usize, out: &mut [i32]) -> usi
 /// 同 rasterize，但图元的中心与宽高先乘 scale（在缩小 1/scale 倍的画面上取扫描线）。
 /// 软边图元取外接形状：径向按椭圆，单向与光带按矩形。
 pub(crate) fn rasterize_scaled(s: &Shape, scale: f64, width: usize, height: usize, out: &mut [i32]) -> usize {
+    rasterize_scaled_windowed(s, scale, width, height, None, out).unwrap_or(0)
+}
+
+fn rasterize_scaled_windowed(s: &Shape, scale: f64, width: usize, height: usize, window: Option<(usize, usize)>, out: &mut [i32]) -> Option<usize> {
     let kind = match s.k {
         KIND_RADIAL => KIND_ELLIPSE,
         KIND_LINEAR | KIND_BAND => KIND_RECT,
         k => k,
     };
     let mut n = 0;
+    let mut out_of_window = false;
     let (cos, sin) = trig(s.r);
     let (sx, sy) = (s.x as f64 * scale, s.y as f64 * scale);
     let (sw, sh) = (s.w as f64 * scale, s.h as f64 * scale);
@@ -90,11 +95,19 @@ pub(crate) fn rasterize_scaled(s: &Shape, scale: f64, width: usize, height: usiz
         let x1 = (xl - 0.5).ceil().max(0.0);
         let x2 = (xr - 0.5).floor().min(last_col);
         if x1 <= x2 {
+            if let Some((wy0, wy1)) = window {
+                let yu = y as usize;
+                if yu < wy0 || yu > wy1 {
+                    out_of_window = true;
+                    return false;
+                }
+            }
             out[n * 3] = y;
             out[n * 3 + 1] = x1 as i32;
             out[n * 3 + 2] = x2 as i32;
             n += 1;
         }
+        true
     };
 
     if kind == KIND_ELLIPSE {
@@ -108,6 +121,11 @@ pub(crate) fn rasterize_scaled(s: &Shape, scale: f64, width: usize, height: usiz
         let hy = (a * a * sin * sin + b * b * cos * cos).sqrt();
         let y0 = (sy - hy - 0.5).ceil().max(0.0) as i32;
         let y1 = (sy + hy - 0.5).floor().min(last_row) as i32;
+        if let Some((wy0, wy1)) = window {
+            if y1 < wy0 as i32 || y0 > wy1 as i32 {
+                return None;
+            }
+        }
         for y in y0..=y1 {
             let dy = y as f64 + 0.5 - sy;
             let qb = bk * dy;
@@ -117,10 +135,12 @@ pub(crate) fn rasterize_scaled(s: &Shape, scale: f64, width: usize, height: usiz
                 continue;
             }
             let q = disc.sqrt();
-            emit(y, sx + (-qb - q) / (2.0 * qa), sx + (-qb + q) / (2.0 * qa));
+            if !emit(y, sx + (-qb - q) / (2.0 * qa), sx + (-qb + q) / (2.0 * qa)) {
+                return None;
+            }
         }
         drop(emit);
-        return n;
+        return (!out_of_window).then_some(n);
     }
 
     // 矩形四角 / 三角形三顶点（局部坐标，尖顶在 +Y）→ 旋转后平移到中心。
@@ -151,6 +171,11 @@ pub(crate) fn rasterize_scaled(s: &Shape, scale: f64, width: usize, height: usiz
     }
     let y0 = (ymin - 0.5).ceil().max(0.0) as i32;
     let y1 = (ymax - 0.5).floor().min(last_row) as i32;
+    if let Some((wy0, wy1)) = window {
+        if y1 < wy0 as i32 || y0 > wy1 as i32 {
+            return None;
+        }
+    }
     for y in y0..=y1 {
         let yc = y as f64 + 0.5;
         let mut xl = f64::INFINITY;
@@ -169,12 +194,12 @@ pub(crate) fn rasterize_scaled(s: &Shape, scale: f64, width: usize, height: usiz
                 xr = x;
             }
         }
-        if xl <= xr {
-            emit(y, xl, xr);
+        if xl <= xr && !emit(y, xl, xr) {
+            return None;
         }
     }
     drop(emit);
-    n
+    (!out_of_window).then_some(n)
 }
 
 /// 抗锯齿覆盖每个像素行取的子扫描线条数。
@@ -210,9 +235,30 @@ impl Cover {
         }
         self.spans.clear();
         if aa && s.k <= KIND_TRIANGLE {
-            aa_spans(s, width, height, &mut self.spans);
+            aa_spans_windowed(s, width, height, None, &mut self.spans);
         } else {
             let rows = rasterize(s, width, height, &mut self.lines);
+            for l in self.lines[..rows * 3].chunks_exact(3) {
+                self.spans.push(Span { y: l[0] as usize, x1: l[1] as usize, x2: l[2] as usize, m: 1.0 });
+            }
+        }
+        !self.spans.is_empty()
+    }
+
+    /// 计算窗口 `y0..=y1` 内的图元覆盖；一旦越出窗口或无有效像素，立即中止并返回 false。
+    pub fn compute_in_window(&mut self, s: &Shape, width: usize, height: usize, aa: bool, y0: usize, y1: usize) -> bool {
+        if self.lines.len() < height * 3 {
+            self.lines.resize(height * 3, 0);
+        }
+        self.spans.clear();
+        if aa && s.k <= KIND_TRIANGLE {
+            if !aa_spans_windowed(s, width, height, Some((y0, y1)), &mut self.spans) {
+                return false;
+            }
+        } else {
+            let Some(rows) = rasterize_scaled_windowed(s, 1.0, width, height, Some((y0, y1)), &mut self.lines) else {
+                return false;
+            };
             for l in self.lines[..rows * 3].chunks_exact(3) {
                 self.spans.push(Span { y: l[0] as usize, x1: l[1] as usize, x2: l[2] as usize, m: 1.0 });
             }
@@ -223,6 +269,19 @@ impl Cover {
     /// 覆盖到的第一行与最后一行
     pub fn rows(&self) -> Option<(usize, usize)> {
         Some((self.spans.first()?.y, self.spans.last()?.y))
+    }
+
+    /// 覆盖的最小外接像素包围盒 `(x0, x1, y0, y1)`（闭区间）。
+    pub fn bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let first = self.spans.first()?;
+        let last = self.spans.last()?;
+        let mut x0 = usize::MAX;
+        let mut x1 = 0;
+        for sp in &self.spans {
+            x0 = x0.min(sp.x1);
+            x1 = x1.max(sp.x2);
+        }
+        Some((x0, x1, first.y, last.y))
     }
 
     /// 逐像素 (像素下标, 覆盖率)，按像素下标递增。软边图元乘上 coverage_row 给出的衰减。
@@ -315,14 +374,19 @@ impl Outline {
     }
 }
 
-/// 硬边图元的抗锯齿覆盖（见 Cover）。
-fn aa_spans(s: &Shape, width: usize, height: usize, out: &mut Vec<Span>) {
+/// 硬边图元的抗锯齿覆盖（见 Cover）。指定 window 时，一旦有有效像素超出窗口立即中止。
+fn aa_spans_windowed(s: &Shape, width: usize, height: usize, window: Option<(usize, usize)>, out: &mut Vec<Span>) -> bool {
     let (outline, ymin, ymax) = Outline::new(s);
     let wf = width as f64;
     let y0 = ymin.floor().max(0.0);
     let y1 = (ymax.ceil() - 1.0).min(height as f64 - 1.0);
     if !(y0 <= y1) {
-        return;
+        return false;
+    }
+    if let Some((wy0, wy1)) = window {
+        if y1 < wy0 as f64 || y0 > wy1 as f64 {
+            return false;
+        }
     }
     let mut subs = [(0.0f64, 0.0f64); AA_SUB];
     for y in y0 as usize..=y1 as usize {
@@ -346,6 +410,7 @@ fn aa_spans(s: &Shape, width: usize, height: usize, out: &mut Vec<Span>) {
         if n == 0 {
             continue;
         }
+        let before_len = out.len();
         let (first, end) = (lo.floor() as usize, (hi.ceil() as usize).min(width));
         // 每条子线都完整盖住的像素：覆盖率正好为 1
         let (a, b) = if n == AA_SUB {
@@ -374,7 +439,14 @@ fn aa_spans(s: &Shape, width: usize, height: usize, out: &mut Vec<Span>) {
                 edge(out, x);
             }
         }
+        if let Some((wy0, wy1)) = window {
+            if out.len() > before_len && (y < wy0 || y > wy1) {
+                out.clear();
+                return false;
+            }
+        }
     }
+    !out.is_empty()
 }
 
 #[cfg(test)]

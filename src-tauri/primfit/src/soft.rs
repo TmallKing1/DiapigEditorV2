@@ -11,12 +11,14 @@
 //! 贪心搜索与精修共用同一种格子。记上面图元的透过率为 g（贪心时为 1）、下面的画面为 B、
 //! r = 去掉该图元后的最终画面 − 目标：
 //! - 按 m² 加权的 8 个：g²、g²B（3 通道）、g²B²（3 通道）、g²(255 − A)²；
-//! - 按 m 加权的 7 个：r·g（3 通道）、r·g·B（3 通道）、rA·g·(255 − A)。
-//! 不保留透明度时两个 Alpha 项为 0。
+//! - 按 m 加权的 8 个：r·g（3 通道）、r·g·B（3 通道）、rA·g·(255 − A)、透明背景权重（仅贪心透明模式使用）。
+//! 不保留透明度时 Alpha 项与透明背景权重均为 0。
+
+use rayon::prelude::*;
 
 use crate::raster::{gradient_kernel, rasterize_scaled, trig, Shape, KIND_LINEAR, KIND_RADIAL};
 
-pub(crate) const CELL: usize = 15;
+pub(crate) const CELL: usize = 16;
 pub(crate) const QUAD: usize = 8;
 pub(crate) const LIN: usize = CELL - QUAD;
 /// 图元短边上至少要有这么多格。单向渐变与光带的外框是硬边（格中心只有「在内 / 在外」两种），
@@ -53,29 +55,65 @@ impl SoftPyramid {
         (y0 / block * block, ((y1 / block + 1) * block - 1).min(self.levels[0].h - 1))
     }
 
-    /// 第 y0–y1 行（闭区间）的逐像素量变了：fill(像素下标, 格子) 写出第 0 级的 15 个数，再逐级求和。
-    pub(crate) fn refresh(&mut self, y0: usize, y1: usize, fill: impl Fn(usize, &mut [f64])) {
+    /// 仅刷新矩形区域 `(x0..=x1, y0..=y1)` 的第 0 级格子并逐级更新上层金字塔；大区域时用 pool 并行。
+    pub(crate) fn refresh_region(
+        &mut self,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        pool: Option<&rayon::ThreadPool>,
+        fill: impl Fn(usize, &mut [f64]) + Sync,
+    ) {
         let w = self.levels[0].w;
-        for (i, cell) in self.levels[0].data[y0 * w * CELL..(y1 + 1) * w * CELL].chunks_exact_mut(CELL).enumerate() {
-            fill(y0 * w + i, cell);
+        let x0 = x0.min(w - 1);
+        let x1 = x1.min(w - 1);
+        if x0 > x1 || y0 > y1 {
+            return;
         }
+        let row_stride = w * CELL;
+        let fill_row = |(row_off, row_slice): (usize, &mut [f64])| {
+            let y = y0 + row_off;
+            for (dx, cell) in row_slice[x0 * CELL..(x1 + 1) * CELL].chunks_exact_mut(CELL).enumerate() {
+                fill(y * w + x0 + dx, cell);
+            }
+        };
+        let l0_slice = &mut self.levels[0].data[y0 * row_stride..(y1 + 1) * row_stride];
+        if let Some(pool) = pool.filter(|_| (y1 - y0 + 1) * (x1 - x0 + 1) >= 4096) {
+            pool.install(|| l0_slice.par_chunks_mut(row_stride).enumerate().for_each(fill_row));
+        } else {
+            l0_slice.chunks_mut(row_stride).enumerate().for_each(fill_row);
+        }
+
         for l in 1..self.levels.len() {
             let (lower, upper) = self.levels.split_at_mut(l);
             let (src, dst) = (&lower[l - 1], &mut upper[0]);
-            for y in (y0 >> l)..=(y1 >> l) {
-                for x in 0..dst.w {
+            let (ly0, ly1) = (y0 >> l, y1 >> l);
+            let (lx0, lx1) = (x0 >> l, (x1 >> l).min(dst.w - 1));
+            let dst_stride = dst.w * CELL;
+            let reduce_row = |(row_off, row_slice): (usize, &mut [f64])| {
+                let y = ly0 + row_off;
+                let sy_end = (y * 2 + 2).min(src.h);
+                for x in lx0..=lx1 {
                     let mut sum = [0.0f64; CELL];
-                    for sy in (y * 2)..(y * 2 + 2).min(src.h) {
-                        for sx in (x * 2)..(x * 2 + 2).min(src.w) {
+                    let sx_end = (x * 2 + 2).min(src.w);
+                    for sy in (y * 2)..sy_end {
+                        for sx in (x * 2)..sx_end {
                             let o = (sy * src.w + sx) * CELL;
                             for (acc, v) in sum.iter_mut().zip(&src.data[o..o + CELL]) {
                                 *acc += v;
                             }
                         }
                     }
-                    let o = (y * dst.w + x) * CELL;
-                    dst.data[o..o + CELL].copy_from_slice(&sum);
+                    let o = x * CELL;
+                    row_slice[o..o + CELL].copy_from_slice(&sum);
                 }
+            };
+            let dst_slice = &mut dst.data[ly0 * dst_stride..(ly1 + 1) * dst_stride];
+            if let Some(pool) = pool.filter(|_| (ly1 - ly0 + 1) * (lx1 - lx0 + 1) >= 2048) {
+                pool.install(|| dst_slice.par_chunks_mut(dst_stride).enumerate().for_each(reduce_row));
+            } else {
+                dst_slice.chunks_mut(dst_stride).enumerate().for_each(reduce_row);
             }
         }
     }
