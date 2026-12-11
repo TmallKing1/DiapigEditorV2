@@ -645,17 +645,19 @@
     width: var(--side-w);
     background: var(--surface);
     box-shadow: var(--shadow-side);
-    overflow-x: hidden;
-    overflow-y: auto;
+    overflow: hidden;
     transition:
       width 220ms var(--ease-out),
       box-shadow 220ms var(--ease-out);
   }
-  /* 内容按目标宽度排版，宽度过渡期间不重新折行 */
+  /* 内容按目标宽度排版，宽度过渡期间不重新折行；滚动由内层承接，
+     外层 overflow: hidden 裁切 pop-in 回弹放大越过 1.0 时的瞬间溢出，避免闪现滚动条 */
   .side-inner {
     width: var(--side-w);
-    /* 缩放支点取侧栏可见区域的中心，而不是内容块的中心 */
-    transform-origin: 50% calc((100vh - var(--topbar-h)) / 2);
+    height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+    transform-origin: 50% 50%;
   }
   @keyframes side-pop-in {
     from {
@@ -771,6 +773,7 @@
     .side,
     .side-inner {
       width: auto;
+      height: auto;
       overflow: visible;
       transition: none;
     }

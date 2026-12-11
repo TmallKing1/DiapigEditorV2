@@ -268,9 +268,9 @@
 </div>
 
 <style>
-  /* 撑满侧栏可见高度：中间内容才能居中、按钮才能靠下；内容更高时整栏由外层滚动 */
+  /* 撑满侧栏可见高度：中间内容才能居中、按钮才能靠下；内容更高时由 .side-inner 滚动 */
   .hside {
-    min-height: calc(100vh - var(--topbar-h));
+    min-height: 100%;
     display: flex;
     flex-direction: column;
     gap: var(--s4);
