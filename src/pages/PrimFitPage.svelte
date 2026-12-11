@@ -214,14 +214,23 @@
     fit.follow = fit.use === fit.done;
   }
 
-  let luaText = $derived.by(() => {
-    fit.done;
-    fit.revision;
+  function buildLuaText(): string {
     const art = currentArt(fit.use);
     if (!art) return "";
     return serializeArtLua(art, { module: p.module, source: fit.resultSource, similarity: similarityAt(fit.use) });
+  }
+
+  let sizeKb = $derived.by(() => {
+    fit.done;
+    fit.revision;
+    if (fit.running) {
+      // 拟合进行中按 O(1) 估算体积，避免每个图元都全量序列化与编码
+      const approxBytes = 460 + p.module.length + fit.resultSource.length + fit.use * 30;
+      return (approxBytes / 1024).toFixed(1);
+    }
+    const text = buildLuaText();
+    return (new TextEncoder().encode(text).length / 1024).toFixed(1);
   });
-  let sizeKb = $derived((new TextEncoder().encode(luaText).length / 1024).toFixed(1));
   let exportFormat = $derived.by(() => {
     fit.done;
     fit.revision;
@@ -245,7 +254,7 @@
     if (!canExport) return;
     busy = true;
     try {
-      const saved = await saveText(luaText, `${p.module}.lua`, {
+      const saved = await saveText(buildLuaText(), `${p.module}.lua`, {
         title: "导出图元拟合结果为 Lua 模块",
         filterName: "Lua 脚本",
         extension: "lua",
