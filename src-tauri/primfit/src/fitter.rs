@@ -189,7 +189,7 @@ impl Fitter {
             gains: Vec::new(),
         };
         if fitter.kinds.iter().any(|k| *k >= 4) {
-            fitter.soft = Some(SoftPyramid::new(width, height));
+            fitter.soft = Some(SoftPyramid::new(width, height, false));
         }
         for y in 0..height {
             fitter.refresh_row(y);
@@ -227,6 +227,9 @@ impl Fitter {
         fitter.target_alpha = Some(alpha);
         fitter.current_alpha = vec![0.0; width*height];
         fitter.alpha_prefix = vec![0.0; height*(width+1)*5];
+        if fitter.soft.is_some() {
+            fitter.soft = Some(SoftPyramid::new(width, height, true));
+        }
         fitter.refresh_all();
         fitter
     }
@@ -284,21 +287,23 @@ impl Fitter {
             // 贪心时图元上面没有别的图元：透过率为 1，下面的画面就是当前画面。每一项都乘该像素的权重 ω。
             soft.refresh_region(x0, x1, y0, y1, None, |p, cell| {
                 let wt = omega[p];
-                cell[0] = wt;
+                cell[0] += wt;
                 for c in 0..3 {
                     let b = current[p * 3 + c];
                     let r = b - target[p * 3 + c] as f64;
-                    cell[1 + c] = b * wt;
-                    cell[4 + c] = b * b * wt;
-                    cell[QUAD + c] = r * wt;
-                    cell[QUAD + 3 + c] = r * b * wt;
+                    cell[1 + c] += b * wt;
+                    cell[4 + c] += b * b * wt;
+                    cell[QUAD + c] += r * wt;
+                    cell[QUAD + 3 + c] += r * b * wt;
                 }
                 if let Some(ta) = target_alpha {
                     let a = current_alpha[p];
                     let remaining = 255.0 - a;
-                    cell[7] = remaining * remaining * wt;
-                    cell[QUAD + 6] = (a - ta[p] as f64) * remaining * wt;
-                    cell[QUAD + 7] = if ta[p] == 0 { wt } else { 0.0 };
+                    cell[7] += remaining * remaining * wt;
+                    cell[QUAD + 6] += (a - ta[p] as f64) * remaining * wt;
+                    if ta[p] == 0 {
+                        cell[QUAD + 7] += wt;
+                    }
                 }
             });
             self.soft = Some(soft);
@@ -660,10 +665,10 @@ impl Fitter {
 
     fn evaluate_search_with_spill(&self, s: &mut Shape, scratch: &mut Scratch, spill: f64, solve_alpha: bool) -> f64 {
         match &self.soft {
-            Some(soft) if s.k >= 4 => {
-                let (quad, lin) = soft.sums(s, &mut scratch.lines, false);
-                soft_delta(s, &quad, &lin, spill, self.min_alpha, solve_alpha)
-            }
+            Some(soft) if s.k >= 4 => match soft.sums(s, &mut scratch.lines) {
+                Some((quad, lin)) => soft_delta(s, &quad, &lin, spill, self.min_alpha, solve_alpha),
+                None => self.evaluate_soft(s, scratch, spill, solve_alpha),
+            },
             _ => self.evaluate_with_spill(s, scratch, spill, solve_alpha),
         }
     }
@@ -758,6 +763,183 @@ impl Fitter {
         if let Some((x0, x1, y0, y1)) = bounds {
             self.refresh_soft_rect(x0, x1, y0, y1);
         }
+    }
+
+    pub(crate) fn shape_bounds(&self, s: &Shape, cover: &mut Cover) -> Option<(usize, usize, usize, usize)> {
+        cover.compute(s, self.w, self.h, self.antialias);
+        cover.bounds()
+    }
+
+    pub(crate) fn save_box(&self, x0: usize, x1: usize, y0: usize, y1: usize, out: &mut BoxSnapshot) {
+        let bw = x1 - x0 + 1;
+        let bh = y1 - y0 + 1;
+        out.x0 = x0;
+        out.x1 = x1;
+        out.y0 = y0;
+        out.y1 = y1;
+        out.error = self.error;
+        out.plain_error_acc = self.plain_error_acc;
+        out.rgb.clear();
+        out.rgb.resize(bw * bh * 3, 0.0);
+        for row in 0..bh {
+            let y = y0 + row;
+            let src_start = (y * self.w + x0) * 3;
+            let dst_start = row * bw * 3;
+            out.rgb[dst_start..dst_start + bw * 3].copy_from_slice(&self.current[src_start..src_start + bw * 3]);
+        }
+        out.alpha.clear();
+        if !self.current_alpha.is_empty() {
+            out.alpha.resize(bw * bh, 0.0);
+            for row in 0..bh {
+                let y = y0 + row;
+                let src_start = y * self.w + x0;
+                let dst_start = row * bw;
+                out.alpha[dst_start..dst_start + bw].copy_from_slice(&self.current_alpha[src_start..src_start + bw]);
+            }
+        }
+    }
+
+    pub(crate) fn restore_box(&mut self, snap: &BoxSnapshot) {
+        let bw = snap.x1 - snap.x0 + 1;
+        let bh = snap.y1 - snap.y0 + 1;
+        for row in 0..bh {
+            let y = snap.y0 + row;
+            let dst_start = (y * self.w + snap.x0) * 3;
+            let src_start = row * bw * 3;
+            self.current[dst_start..dst_start + bw * 3].copy_from_slice(&snap.rgb[src_start..src_start + bw * 3]);
+        }
+        if !self.current_alpha.is_empty() {
+            for row in 0..bh {
+                let y = snap.y0 + row;
+                let dst_start = y * self.w + snap.x0;
+                let src_start = row * bw;
+                self.current_alpha[dst_start..dst_start + bw].copy_from_slice(&snap.alpha[src_start..src_start + bw]);
+            }
+        }
+        self.error = snap.error;
+        self.plain_error_acc = snap.plain_error_acc;
+        for y in snap.y0..=snap.y1 {
+            self.refresh_row_range(y, snap.x0, snap.x1);
+        }
+        self.refresh_row_cum();
+        self.refresh_soft_rect(snap.x0, snap.x1, snap.y0, snap.y1);
+    }
+
+    pub(crate) fn rebuild_box(&mut self, shapes: &[Shape], x0: usize, x1: usize, y0: usize, y1: usize, cover: &mut Cover) {
+        let bg = [((self.bg >> 16) & 255) as f64, ((self.bg >> 8) & 255) as f64, (self.bg & 255) as f64];
+        let mut old_err = 0.0;
+        let mut old_plain = 0.0;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let p = y * self.w + x;
+                let wt = self.omega[p];
+                for c in 0..3 {
+                    let i = p * 3 + c;
+                    let d = self.current[i] - self.target[i] as f64;
+                    let dd = d * d;
+                    old_plain += dd;
+                    old_err += dd * wt;
+                    self.current[i] = bg[c];
+                }
+                if let Some(ta) = &self.target_alpha {
+                    let d = self.current_alpha[p] - ta[p] as f64;
+                    let dd = d * d;
+                    old_plain += dd;
+                    old_err += dd * wt;
+                    self.current_alpha[p] = 0.0;
+                }
+            }
+        }
+
+        let (x0i, x1i, y0i, y1i) = (x0 as i32, x1 as i32, y0 as i32, y1 as i32);
+        let transparent = self.target_alpha.is_some();
+        for s in shapes {
+            let reach = (s.w + s.h) / 2 + 2;
+            if s.x + reach < x0i || s.x - reach > x1i || s.y + reach < y0i || s.y - reach > y1i {
+                continue;
+            }
+            if !cover.compute(s, self.w, self.h, self.antialias) {
+                continue;
+            }
+            let al = s.a as f64 / 255.0;
+            let col = [((s.c >> 16) & 255) as f64, ((s.c >> 8) & 255) as f64, (s.c & 255) as f64];
+            for sp in &cover.spans {
+                if sp.y < y0 || sp.y > y1 {
+                    continue;
+                }
+                let sx1 = sp.x1.max(x0);
+                let sx2 = sp.x2.min(x1);
+                if sx1 > sx2 {
+                    continue;
+                }
+                for (p, m) in crate::raster::coverage_row(s, sp.y, sx1, sx2, self.w) {
+                    let q = al * m * sp.m;
+                    if transparent {
+                        self.current_alpha[p] += (255.0 - self.current_alpha[p]) * q;
+                    }
+                    for c in 0..3 {
+                        let v = &mut self.current[p * 3 + c];
+                        *v += (col[c] - *v) * q;
+                    }
+                }
+            }
+        }
+
+        let mut new_err = 0.0;
+        let mut new_plain = 0.0;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let p = y * self.w + x;
+                let wt = self.omega[p];
+                for c in 0..3 {
+                    let i = p * 3 + c;
+                    let d = self.current[i] - self.target[i] as f64;
+                    let dd = d * d;
+                    new_plain += dd;
+                    new_err += dd * wt;
+                }
+                if let Some(ta) = &self.target_alpha {
+                    let d = self.current_alpha[p] - ta[p] as f64;
+                    let dd = d * d;
+                    new_plain += dd;
+                    new_err += dd * wt;
+                }
+            }
+        }
+        self.error += new_err - old_err;
+        self.plain_error_acc += new_plain - old_plain;
+        for y in y0..=y1 {
+            self.refresh_row_range(y, x0, x1);
+        }
+        self.refresh_row_cum();
+        self.refresh_soft_rect(x0, x1, y0, y1);
+    }
+
+    pub(crate) fn preview_add_delta(&self, s: &Shape, cover: &mut Cover) -> f64 {
+        if !cover.compute(s, self.w, self.h, self.antialias) {
+            return 0.0;
+        }
+        let al = s.a as f64 / 255.0;
+        let col = [((s.c >> 16) & 255) as f64, ((s.c >> 8) & 255) as f64, (s.c & 255) as f64];
+        let mut delta = 0.0;
+        for (pixel, m) in cover.pixels(s, self.w) {
+            let q = al * m;
+            let wt = self.omega[pixel];
+            if let Some(target) = &self.target_alpha {
+                let before = self.current_alpha[pixel];
+                let after = before + (255.0 - before) * q;
+                let t = target[pixel] as f64;
+                delta += ((after - t).powi(2) - (before - t).powi(2)) * wt;
+            }
+            for c in 0..3 {
+                let p = pixel * 3 + c;
+                let t = self.target[p] as f64;
+                let before = self.current[p];
+                let after = before + (col[c] - before) * q;
+                delta += ((after - t) * (after - t) - (before - t) * (before - t)) * wt;
+            }
+        }
+        delta
     }
 
     fn clamp(&self, m: Raw) -> Shape {
@@ -988,6 +1170,18 @@ fn alpha_distance_field(alpha: &[u8], w: usize, h: usize) -> Vec<f32> {
     dist
 }
 
+#[derive(Default)]
+pub(crate) struct BoxSnapshot {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    rgb: Vec<f64>,
+    alpha: Vec<f64>,
+    error: f64,
+    plain_error_acc: f64,
+}
+
 /// 由软边图元的加权和（见 soft.rs）求最优颜色（与可选最优不透明度）与整图平方误差变化量；没有覆盖时返回正无穷。
 fn soft_delta(s: &mut Shape, quad: &[f64; QUAD], lin: &[f64; LIN], spill: f64, min_alpha: i32, solve_alpha: bool) -> f64 {
     if quad[0] <= 1e-20 {
@@ -1016,5 +1210,47 @@ fn soft_delta(s: &mut Shape, quad: &[f64; QUAD], lin: &[f64; LIN], spill: f64, m
         let (color, delta) = m.eval_at(s.a);
         s.c = color;
         delta
+    }
+}
+
+#[cfg(test)]
+mod box_tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_box_and_restore_match_full_rebuild() {
+        let (w, h) = (48, 36);
+        let mut rng = Rng::new(77);
+        let data: Vec<u8> = (0..w * h * 3).map(|_| rng.int(256) as u8).collect();
+        let opts = FitOptions { kinds: vec![1, 2, 3, 4, 5, 6], antialias: true, guided: 1.0, ..FitOptions::default() };
+        let mut fit = Fitter::new(data.clone(), w, h, &opts);
+        let mut scratch = fit.scratch();
+        let mut shapes = Vec::new();
+        for _ in 0..20 {
+            let mut s = fit.random_shape(&mut rng);
+            if fit.evaluate(&mut s, &mut scratch).is_finite() {
+                fit.add(&s);
+                shapes.push(s);
+            }
+        }
+        let orig_current = fit.current.clone();
+        let orig_err = fit.error();
+        let mut cover = Cover::default();
+        let mut snap = BoxSnapshot::default();
+        let (x0, x1, y0, y1) = fit.shape_bounds(&shapes[5], &mut cover).unwrap();
+        fit.save_box(x0, x1, y0, y1, &mut snap);
+        let without: Vec<Shape> = shapes.iter().enumerate().filter(|(i, _)| *i != 5).map(|(_, s)| *s).collect();
+        fit.rebuild_box(&without, x0, x1, y0, y1, &mut cover);
+
+        let mut oracle = Fitter::new(data, w, h, &opts);
+        oracle.rebuild(&without);
+        for (a, b) in fit.current.iter().zip(&oracle.current) {
+            assert!((a - b).abs() < 1e-10);
+        }
+        assert!((fit.error() - oracle.error()).abs() < 1e-6);
+
+        fit.restore_box(&snap);
+        assert_eq!(fit.current, orig_current);
+        assert_eq!(fit.error(), orig_err);
     }
 }

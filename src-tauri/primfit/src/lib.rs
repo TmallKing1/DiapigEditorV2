@@ -23,6 +23,7 @@ mod solve;
 mod target;
 
 pub use fitter::{Budget, FitOptions, Fitter, Scratch, BUDGET_FAST, BUDGET_FINE, BUDGET_NORMAL};
+use fitter::BoxSnapshot;
 pub use raster::{rasterize, Cover, Span, AA_SUB, Shape, KIND_ELLIPSE, KIND_RECT, KIND_TRIANGLE, KIND_RADIAL, KIND_LINEAR, KIND_BAND, gradient_kernel, coverage_row};
 pub use rng::{seed_for, Rng};
 pub use target::{average_color, prepare_target, prepare_target_alpha, prepare_weights, resize_rgba, Target, AlphaTarget};
@@ -42,13 +43,17 @@ fn make_pool(threads: usize) -> Option<rayon::ThreadPool> {
     }
 }
 
-/// 一组搜索任务：硬边一组占 threads 个；各种软边合起来再占 threads 个，轮流分给每种（每种至少一个）。
-/// 于是多开几种软边不再成倍增加工作量。只有一组时每个任务的随机数种子与最初的实现相同。
+/// 一组搜索任务：硬边一组占 threads 个；各种软边合起来最多占 threads 个（至少每种一个），
+/// 当硬软混用且软边长期未胜出时动态收缩软边配额与候选数，减少纯硬边图上的无效软边扫描。
 struct Searcher {
     pool: Option<rayon::ThreadPool>,
     groups: Vec<Vec<u8>>,
     hard: bool,
     hard_tasks: usize,
+    soft_max: usize,
+    soft_min: usize,
+    recent_soft: u32,
+    seen: u32,
     scratches: Vec<Scratch>,
 }
 
@@ -64,7 +69,55 @@ impl Searcher {
             groups,
             hard,
             hard_tasks,
+            soft_max: soft_tasks,
+            soft_min: soft_groups,
+            recent_soft: 0,
+            seen: 0,
             scratches: (0..hard_tasks + soft_tasks).map(|_| fitter.scratch()).collect(),
+        }
+    }
+
+    fn record_winner(&mut self, k: u8) {
+        if self.hard && self.soft_min > 0 {
+            self.recent_soft = (self.recent_soft << 1) | u32::from(k >= 4);
+            self.seen = self.seen.saturating_add(1);
+        }
+    }
+
+    fn seed_history(&mut self, shapes: &[Shape]) {
+        if !self.hard || self.soft_min == 0 || shapes.is_empty() {
+            return;
+        }
+        let mut bits = 0u32;
+        let mut count = 0u32;
+        for s in shapes.iter().rev().take(16).rev() {
+            bits = (bits << 1) | u32::from(s.k >= 4);
+            count += 1;
+        }
+        self.recent_soft = bits;
+        self.seen = count;
+    }
+
+    fn soft_schedule(&self, budget: Budget) -> (usize, Budget) {
+        if !self.hard || self.soft_min == 0 || self.seen < 4 {
+            return (self.soft_max, budget);
+        }
+        let window = self.seen.min(16);
+        let mask = (1u32 << window) - 1;
+        let wins = (self.recent_soft & mask).count_ones();
+        if wins * 2 >= window {
+            (self.soft_max, budget)
+        } else if wins * 4 >= window {
+            ((self.soft_max / 2).max(self.soft_min), budget)
+        } else if wins > 0 {
+            (self.soft_min, budget)
+        } else {
+            let b = if self.seen >= 8 {
+                Budget { candidates: (budget.candidates / 2).max(32), restarts: 1, age: budget.age }
+            } else {
+                budget
+            };
+            (self.soft_min, b)
         }
     }
 
@@ -73,17 +126,23 @@ impl Searcher {
     fn best(&mut self, fitter: &Fitter, budget: Budget, seed: u32, index: u32, stopped: &(impl Fn() -> bool + Sync)) -> Shape {
         let (groups, hard, hard_tasks) = (&self.groups, self.hard as usize, self.hard_tasks);
         let soft_groups = groups.len() - hard;
+        let (active_soft, soft_budget) = self.soft_schedule(budget);
+        let active_total = hard_tasks + active_soft;
         let search = |(j, scratch): (usize, &mut Scratch)| {
             // 任务 j → (组, 组内序号)
-            let (g, worker) = if j < hard_tasks { (0, j) } else { (hard + (j - hard_tasks) % soft_groups, (j - hard_tasks) / soft_groups) };
+            let (g, worker, task_budget) = if j < hard_tasks {
+                (0, j, budget)
+            } else {
+                (hard + (j - hard_tasks) % soft_groups, (j - hard_tasks) / soft_groups, soft_budget)
+            };
             let group = &groups[g];
             let group_seed = if group[0] <= 3 { seed } else { seed_for(seed, 0x6000 + group[0] as u32, 0) };
             let mut rng = Rng::new(seed_for(group_seed, index, worker as u32));
-            fitter.search_from(&mut rng, budget, scratch, group, stopped)
+            fitter.search_from(&mut rng, task_budget, scratch, group, stopped)
         };
         let results: Vec<Shape> = match &self.pool {
-            Some(pool) => pool.install(|| self.scratches.par_iter_mut().enumerate().map(search).collect()),
-            _ => self.scratches.iter_mut().enumerate().map(search).collect(),
+            Some(pool) => pool.install(|| self.scratches[..active_total].par_iter_mut().enumerate().map(search).collect()),
+            _ => self.scratches[..active_total].iter_mut().enumerate().map(search).collect(),
         };
         // 按任务序号取第一个最小值，结果与线程调度无关
         let mut best = results[0];
@@ -121,6 +180,8 @@ fn relocate(
     order.sort_by(|a, b| gains[*a].total_cmp(&gains[*b]));
     // 原来的序号 → 现在的位置（前面有图元被搬走后，后面的都往前挪一位）
     let mut position: Vec<usize> = (0..n).collect();
+    let mut snap = BoxSnapshot::default();
+    let mut cover = Cover::default();
     let (mut fails, mut moved) = (0, false);
     for (attempt, &original) in order.iter().take((n / 10).clamp(1, RELOCATE_MAX)).enumerate() {
         if stopped() {
@@ -129,16 +190,20 @@ fn relocate(
         let p = position[original];
         let before = fitter.error();
         let removed = shapes[p];
+        let bounds = fitter.shape_bounds(&removed, &mut cover);
         shapes[p..].rotate_left(1);
-        fitter.rebuild(&shapes[..n - 1]);
+        if let Some((x0, x1, y0, y1)) = bounds {
+            fitter.save_box(x0, x1, y0, y1, &mut snap);
+            fitter.rebuild_box(&shapes[..n - 1], x0, x1, y0, y1, &mut cover);
+        }
         let found = searcher.best(fitter, budget, seed, 0x7E10_0000 + attempt as u32, stopped);
-        let mut keep = !stopped() && found.delta < 0.0;
+        let keep = !stopped()
+            && found.delta < 0.0
+            && (fitter.error() + fitter.preview_add_delta(&found, &mut cover)) < before;
         if keep {
             fitter.add(&found);
-            keep = fitter.error() < before;
-        }
-        if keep {
             shapes[n - 1] = found;
+            searcher.record_winner(found.k);
             for q in position.iter_mut() {
                 if *q > p {
                     *q -= 1;
@@ -148,7 +213,9 @@ fn relocate(
         } else {
             shapes[n - 1] = removed;
             shapes[p..].rotate_right(1);
-            fitter.rebuild(shapes);
+            if bounds.is_some() {
+                fitter.restore_box(&snap);
+            }
             fails += 1;
             if fails >= RELOCATE_FAILS {
                 break;
@@ -179,6 +246,7 @@ pub fn run_refine(
 ) -> usize {
     let threads = threads.max(1);
     let mut searcher = Searcher::new(fitter, threads);
+    searcher.seed_history(shapes);
     for pass in 0..passes {
         // 每一轮用不同的种子，不重复上一轮试过的改动
         let pass_seed = seed_for(seed, 0x5EED_0000 + pass as u32, 0);
@@ -216,6 +284,7 @@ pub fn run_fit(
         }
         fitter.add(&best);
         shapes.push(best);
+        searcher.record_winner(best.k);
         on_shape(&best, i, fitter);
     }
     shapes

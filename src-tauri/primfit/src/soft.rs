@@ -14,6 +14,8 @@
 //! - 按 m 加权的 8 个：r·g（3 通道）、r·g·B（3 通道）、rA·g·(255 − A)、透明背景权重（仅贪心透明模式使用）。
 //! 不保留透明度时 Alpha 项与透明背景权重均为 0。
 
+use std::sync::OnceLock;
+
 use rayon::prelude::*;
 
 use crate::raster::{gradient_kernel, rasterize_scaled, trig, Shape, KIND_LINEAR, KIND_RADIAL};
@@ -26,36 +28,70 @@ pub(crate) const LIN: usize = CELL - QUAD;
 const MIN_SAMPLES_RADIAL: i32 = 8;
 const MIN_SAMPLES_RECT: i32 = 16;
 
+const RADIAL_LUT_N: usize = 1024;
+
+fn radial_lut() -> &'static [f64; RADIAL_LUT_N + 1] {
+    static LUT: OnceLock<[f64; RADIAL_LUT_N + 1]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0; RADIAL_LUT_N + 1];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = gradient_kernel((i as f64 / RADIAL_LUT_N as f64).sqrt());
+        }
+        table
+    })
+}
+
+#[inline(always)]
+fn radial_kernel_sq(lut: &[f64; RADIAL_LUT_N + 1], r2: f64) -> f64 {
+    if r2 <= 0.0 {
+        1.0
+    } else if r2 >= 1.0 {
+        0.0
+    } else {
+        let pos = r2 * RADIAL_LUT_N as f64;
+        let idx = pos as usize;
+        let frac = pos - idx as f64;
+        let lo = lut[idx];
+        lo + frac * (lut[idx + 1] - lo)
+    }
+}
+
 struct Level {
     w: usize,
     h: usize,
-    data: Vec<f64>,
+    data: Vec<f32>,
 }
 
 pub(crate) struct SoftPyramid {
-    /// levels[0] 是原尺寸，之后每级宽高减半（向上取整）
+    orig_w: usize,
+    orig_h: usize,
+    transparent: bool,
+    /// 不存满分辨率级：levels[0] 为 2×2 降采样，之后每级宽高继续减半（向上取整）
     levels: Vec<Level>,
 }
 
 impl SoftPyramid {
-    pub(crate) fn new(width: usize, height: usize) -> Self {
-        let mut levels = vec![Level { w: width, h: height, data: vec![0.0; width * height * CELL] }];
+    pub(crate) fn new(width: usize, height: usize, transparent: bool) -> Self {
+        let mut levels = Vec::new();
         let (mut w, mut h) = (width, height);
         while w.min(h) >= 16 {
             w = (w + 1) / 2;
             h = (h + 1) / 2;
-            levels.push(Level { w, h, data: vec![0.0; w * h * CELL] });
+            levels.push(Level { w, h, data: vec![0.0f32; w * h * CELL] });
         }
-        SoftPyramid { levels }
+        SoftPyramid { orig_w: width, orig_h: height, transparent, levels }
     }
 
     /// 把行范围向外扩到最粗一级的格子边界：刷新这个范围后，范围内每一级的格子都只含刷新过的行。
     pub(crate) fn aligned(&self, y0: usize, y1: usize) -> (usize, usize) {
-        let block = 1usize << (self.levels.len() - 1);
-        (y0 / block * block, ((y1 / block + 1) * block - 1).min(self.levels[0].h - 1))
+        if self.levels.is_empty() {
+            return (y0, y1);
+        }
+        let block = 1usize << self.levels.len();
+        (y0 / block * block, ((y1 / block + 1) * block - 1).min(self.orig_h - 1))
     }
 
-    /// 仅刷新矩形区域 `(x0..=x1, y0..=y1)` 的第 0 级格子并逐级更新上层金字塔；大区域时用 pool 并行。
+    /// 仅刷新矩形区域 `(x0..=x1, y0..=y1)` 对应的各降采样级；`fill(pixel, acc)` 将单个源像素累加进 `acc`。
     pub(crate) fn refresh_region(
         &mut self,
         x0: usize,
@@ -63,35 +99,60 @@ impl SoftPyramid {
         y0: usize,
         y1: usize,
         pool: Option<&rayon::ThreadPool>,
-        fill: impl Fn(usize, &mut [f64]) + Sync,
+        fill: impl Fn(usize, &mut [f64; CELL]) + Sync,
     ) {
-        let w = self.levels[0].w;
-        let x0 = x0.min(w - 1);
-        let x1 = x1.min(w - 1);
+        if self.levels.is_empty() || self.orig_w == 0 || self.orig_h == 0 {
+            return;
+        }
+        let x0 = x0.min(self.orig_w - 1);
+        let x1 = x1.min(self.orig_w - 1);
+        let y0 = y0.min(self.orig_h - 1);
+        let y1 = y1.min(self.orig_h - 1);
         if x0 > x1 || y0 > y1 {
             return;
         }
-        let row_stride = w * CELL;
-        let fill_row = |(row_off, row_slice): (usize, &mut [f64])| {
-            let y = y0 + row_off;
-            for (dx, cell) in row_slice[x0 * CELL..(x1 + 1) * CELL].chunks_exact_mut(CELL).enumerate() {
-                fill(y * w + x0 + dx, cell);
+
+        // levels[0]：直接由源像素 2×2 归约写入 f32
+        {
+            let (orig_w, orig_h) = (self.orig_w, self.orig_h);
+            let dst = &mut self.levels[0];
+            let (cx0, cx1) = (x0 >> 1, (x1 >> 1).min(dst.w - 1));
+            let (cy0, cy1) = (y0 >> 1, (y1 >> 1).min(dst.h - 1));
+            let dst_stride = dst.w * CELL;
+            let fill_row = |(row_off, row_slice): (usize, &mut [f32])| {
+                let cy = cy0 + row_off;
+                let sy_end = (cy * 2 + 2).min(orig_h);
+                for cx in cx0..=cx1 {
+                    let mut sum = [0.0f64; CELL];
+                    let sx_end = (cx * 2 + 2).min(orig_w);
+                    for sy in (cy * 2)..sy_end {
+                        let row_base = sy * orig_w;
+                        for sx in (cx * 2)..sx_end {
+                            fill(row_base + sx, &mut sum);
+                        }
+                    }
+                    let o = cx * CELL;
+                    for (out, &v) in row_slice[o..o + CELL].iter_mut().zip(&sum) {
+                        *out = v as f32;
+                    }
+                }
+            };
+            let dst_slice = &mut dst.data[cy0 * dst_stride..(cy1 + 1) * dst_stride];
+            if let Some(pool) = pool.filter(|_| (cy1 - cy0 + 1) * (cx1 - cx0 + 1) >= 1024) {
+                pool.install(|| dst_slice.par_chunks_mut(dst_stride).enumerate().for_each(fill_row));
+            } else {
+                dst_slice.chunks_mut(dst_stride).enumerate().for_each(fill_row);
             }
-        };
-        let l0_slice = &mut self.levels[0].data[y0 * row_stride..(y1 + 1) * row_stride];
-        if let Some(pool) = pool.filter(|_| (y1 - y0 + 1) * (x1 - x0 + 1) >= 4096) {
-            pool.install(|| l0_slice.par_chunks_mut(row_stride).enumerate().for_each(fill_row));
-        } else {
-            l0_slice.chunks_mut(row_stride).enumerate().for_each(fill_row);
         }
 
         for l in 1..self.levels.len() {
             let (lower, upper) = self.levels.split_at_mut(l);
             let (src, dst) = (&lower[l - 1], &mut upper[0]);
-            let (ly0, ly1) = (y0 >> l, y1 >> l);
-            let (lx0, lx1) = (x0 >> l, (x1 >> l).min(dst.w - 1));
+            let shift = l + 1;
+            let (ly0, ly1) = (y0 >> shift, (y1 >> shift).min(dst.h - 1));
+            let (lx0, lx1) = (x0 >> shift, (x1 >> shift).min(dst.w - 1));
             let dst_stride = dst.w * CELL;
-            let reduce_row = |(row_off, row_slice): (usize, &mut [f64])| {
+            let reduce_row = |(row_off, row_slice): (usize, &mut [f32])| {
                 let y = ly0 + row_off;
                 let sy_end = (y * 2 + 2).min(src.h);
                 for x in lx0..=lx1 {
@@ -100,17 +161,19 @@ impl SoftPyramid {
                     for sy in (y * 2)..sy_end {
                         for sx in (x * 2)..sx_end {
                             let o = (sy * src.w + sx) * CELL;
-                            for (acc, v) in sum.iter_mut().zip(&src.data[o..o + CELL]) {
-                                *acc += v;
+                            for (acc, &v) in sum.iter_mut().zip(&src.data[o..o + CELL]) {
+                                *acc += v as f64;
                             }
                         }
                     }
                     let o = x * CELL;
-                    row_slice[o..o + CELL].copy_from_slice(&sum);
+                    for (out, &v) in row_slice[o..o + CELL].iter_mut().zip(&sum) {
+                        *out = v as f32;
+                    }
                 }
             };
             let dst_slice = &mut dst.data[ly0 * dst_stride..(ly1 + 1) * dst_stride];
-            if let Some(pool) = pool.filter(|_| (ly1 - ly0 + 1) * (lx1 - lx0 + 1) >= 2048) {
+            if let Some(pool) = pool.filter(|_| (ly1 - ly0 + 1) * (lx1 - lx0 + 1) >= 1024) {
                 pool.install(|| dst_slice.par_chunks_mut(dst_stride).enumerate().for_each(reduce_row));
             } else {
                 dst_slice.chunks_mut(dst_stride).enumerate().for_each(reduce_row);
@@ -118,60 +181,118 @@ impl SoftPyramid {
         }
     }
 
-    /// 图元 s 该用哪一级
-    fn level_for(&self, s: &Shape) -> usize {
+    /// 图元 s 该用哪一级；过小或无降采样级时返回 None（调用方走精确逐像素求和）。
+    fn level_for(&self, s: &Shape) -> Option<usize> {
+        if self.levels.is_empty() {
+            return None;
+        }
         let side = s.w.min(s.h);
         let min = if s.k == KIND_RADIAL { MIN_SAMPLES_RADIAL } else { MIN_SAMPLES_RECT };
-        let mut level = 0;
-        while level + 1 < self.levels.len() && (side >> (level + 1)) >= min {
-            level += 1;
+        if (side >> 1) < min {
+            return None;
         }
-        level
+        let mut idx = 0;
+        while idx + 1 < self.levels.len() && (side >> (idx + 2)) >= min {
+            idx += 1;
+        }
+        Some(idx)
     }
 
-    /// 图元覆盖范围内的加权和：（按 m² 加权的 8 个，按 m 加权的 7 个）。
-    /// exact 为真时在第 0 级逐像素求和，与逐像素公式一致；否则按图元大小选一级近似。
+    /// 图元覆盖范围内的近似加权和；小图元返回 None，由调用方直接走精确逐像素求和。
     /// lines 至少要有 画面高 × 3 个元素。
-    pub(crate) fn sums(&self, s: &Shape, lines: &mut [i32], exact: bool) -> ([f64; QUAD], [f64; LIN]) {
-        let l = if exact { 0 } else { self.level_for(s) };
-        let level = &self.levels[l];
-        let step = (1usize << l) as f64;
+    pub(crate) fn sums(&self, s: &Shape, lines: &mut [i32]) -> Option<([f64; QUAD], [f64; LIN])> {
+        let idx = self.level_for(s)?;
+        let level = &self.levels[idx];
+        let step = (1usize << (idx + 1)) as f64;
         let rows = rasterize_scaled(s, 1.0 / step, level.w, level.h, lines);
         let (cos, sin) = trig(s.r);
         let (inv_w, inv_h) = (1.0 / s.w as f64, 1.0 / s.h as f64);
         let (step_x, step_y) = (cos * step, -sin * step);
-        let kind = s.k;
         let mut quad = [0.0f64; QUAD];
         let mut lin = [0.0f64; LIN];
-        for line in lines[..rows * 3].chunks_exact(3) {
-            let (y, x1, x2) = (line[0] as usize, line[1] as usize, line[2] as usize);
-            // 格中心在原尺寸画面里的位置，转到图元的局部坐标
-            let dx = (x1 as f64 + 0.5) * step - s.x as f64;
-            let dy = (y as f64 + 0.5) * step - s.y as f64;
-            let mut lx = dx * cos + dy * sin;
-            let mut ly = -dx * sin + dy * cos;
-            let o = (y * level.w + x1) * CELL;
-            for cell in level.data[o..o + (x2 - x1 + 1) * CELL].chunks_exact(CELL) {
-                let m = if kind == KIND_RADIAL {
-                    let (u, v) = (2.0 * lx * inv_w, 2.0 * ly * inv_h);
-                    gradient_kernel((u * u + v * v).sqrt())
-                } else if kind == KIND_LINEAR {
-                    gradient_kernel((lx * inv_w + 0.5 - 0.120) / 0.860)
-                } else {
-                    gradient_kernel(((2.0 * lx * inv_w).abs() - 0.145) / 0.830)
-                };
-                lx += step_x;
-                ly += step_y;
-                let m2 = m * m;
-                for (acc, v) in quad.iter_mut().zip(&cell[..QUAD]) {
-                    *acc += m2 * v;
+        let transparent = self.transparent;
+
+        #[inline(always)]
+        fn accum(m: f64, cell: &[f32], quad: &mut [f64; QUAD], lin: &mut [f64; LIN], transparent: bool) {
+            let m2 = m * m;
+            if transparent {
+                for (acc, &v) in quad.iter_mut().zip(&cell[..QUAD]) {
+                    *acc += m2 * v as f64;
                 }
-                for (acc, v) in lin.iter_mut().zip(&cell[QUAD..]) {
-                    *acc += m * v;
+                for (acc, &v) in lin.iter_mut().zip(&cell[QUAD..]) {
+                    *acc += m * v as f64;
+                }
+            } else {
+                for (acc, &v) in quad[..7].iter_mut().zip(&cell[..7]) {
+                    *acc += m2 * v as f64;
+                }
+                for (acc, &v) in lin[..6].iter_mut().zip(&cell[QUAD..QUAD + 6]) {
+                    *acc += m * v as f64;
                 }
             }
         }
-        (quad, lin)
+
+        if s.k == KIND_RADIAL {
+            let lut = radial_lut();
+            let (du, dv) = (2.0 * step_x * inv_w, 2.0 * step_y * inv_h);
+            for line in lines[..rows * 3].chunks_exact(3) {
+                let (y, x1, x2) = (line[0] as usize, line[1] as usize, line[2] as usize);
+                let dx = (x1 as f64 + 0.5) * step - s.x as f64;
+                let dy = (y as f64 + 0.5) * step - s.y as f64;
+                let mut u = 2.0 * (dx * cos + dy * sin) * inv_w;
+                let mut v = 2.0 * (-dx * sin + dy * cos) * inv_h;
+                let o = (y * level.w + x1) * CELL;
+                for cell in level.data[o..o + (x2 - x1 + 1) * CELL].chunks_exact(CELL) {
+                    let r2 = u * u + v * v;
+                    u += du;
+                    v += dv;
+                    if r2 >= 1.0 {
+                        continue;
+                    }
+                    let m = radial_kernel_sq(lut, r2);
+                    accum(m, cell, &mut quad, &mut lin, transparent);
+                }
+            }
+        } else if s.k == KIND_LINEAR {
+            let ds = step_x * inv_w / 0.860;
+            for line in lines[..rows * 3].chunks_exact(3) {
+                let (y, x1, x2) = (line[0] as usize, line[1] as usize, line[2] as usize);
+                let dx = (x1 as f64 + 0.5) * step - s.x as f64;
+                let dy = (y as f64 + 0.5) * step - s.y as f64;
+                let lx = dx * cos + dy * sin;
+                let mut t = (lx * inv_w + 0.5 - 0.120) / 0.860;
+                let o = (y * level.w + x1) * CELL;
+                for cell in level.data[o..o + (x2 - x1 + 1) * CELL].chunks_exact(CELL) {
+                    let cur = t;
+                    t += ds;
+                    if cur >= 1.0 {
+                        continue;
+                    }
+                    let m = gradient_kernel(cur);
+                    accum(m, cell, &mut quad, &mut lin, transparent);
+                }
+            }
+        } else {
+            let du = 2.0 * step_x * inv_w;
+            const INV_SPAN: f64 = 1.0 / 0.830;
+            for line in lines[..rows * 3].chunks_exact(3) {
+                let (y, x1, x2) = (line[0] as usize, line[1] as usize, line[2] as usize);
+                let dx = (x1 as f64 + 0.5) * step - s.x as f64;
+                let dy = (y as f64 + 0.5) * step - s.y as f64;
+                let mut u = 2.0 * (dx * cos + dy * sin) * inv_w;
+                let o = (y * level.w + x1) * CELL;
+                for cell in level.data[o..o + (x2 - x1 + 1) * CELL].chunks_exact(CELL) {
+                    let s_band = (u.abs() - 0.145) * INV_SPAN;
+                    u += du;
+                    if s_band >= 1.0 {
+                        continue;
+                    }
+                    let m = gradient_kernel(s_band);
+                    accum(m, cell, &mut quad, &mut lin, transparent);
+                }
+            }
+        }
+        Some((quad, lin))
     }
 }
 
@@ -292,8 +413,20 @@ mod tests {
             fit.refresh_all();
             for (s, old) in shapes.iter().zip(&before) {
                 let new = fit.evaluate_search(&mut s.clone(), &mut scratch);
-                assert!((new - old).abs() <= 1e-9 * old.abs().max(1.0) + 1e-6 || (!new.is_finite() && !old.is_finite()), "{new} vs {old}: {s:?}");
+                assert!((new - old).abs() <= 1e-6 * old.abs().max(1.0) + 1e-3 || (!new.is_finite() && !old.is_finite()), "{new} vs {old}: {s:?}");
             }
+        }
+    }
+
+    #[test]
+    fn radial_lut_matches_exact_kernel() {
+        let lut = super::radial_lut();
+        for i in 0..=2000 {
+            let r2 = i as f64 / 2000.0;
+            let got = super::radial_kernel_sq(lut, r2);
+            let want = super::gradient_kernel(r2.sqrt());
+            let tol = if r2 >= 0.01 { 2e-4 } else { 5e-3 };
+            assert!((got - want).abs() <= tol, "r2={r2}: {got} vs {want}");
         }
     }
 }

@@ -64,57 +64,69 @@ impl Window {
         solve_sums(&sums, s, solve_color, min_alpha, solve_alpha)
     }
 
-    /// 软边图元：加权和取自多级评估数据（见 soft.rs），窗口行范围以外的格子没有刷新，所以同样只接受
-    /// 落在窗口里的候选。exact 为真时逐像素精确求和，否则按图元大小近似。
-    fn evaluate_soft(&self, pyramid: &SoftPyramid, s: &mut Shape, cover: &mut Cover, exact: bool, solve_color: bool, min_alpha: i32, solve_alpha: bool) -> f64 {
+    /// 软边图元：exact 为真或图元过小时走逐像素精确求和；否则用多级金字塔近似。
+    fn evaluate_soft(
+        &self,
+        pyramid: &SoftPyramid,
+        ctx: &RefineCtx<'_>,
+        s: &mut Shape,
+        cover: &mut Cover,
+        exact: bool,
+        solve_color: bool,
+        min_alpha: i32,
+        solve_alpha: bool,
+    ) -> f64 {
         if !cover.compute_in_window(s, self.width, self.height, false, self.y0, self.y1) {
             return f64::INFINITY;
         }
-        let (quad, lin) = pyramid.sums(s, &mut cover.lines, exact);
-        let mut sums = [0.0f64; M];
-        sums[0] = quad[0];
-        for c in 0..3 {
-            sums[1 + c * 4] = quad[1 + c];
-            sums[2 + c * 4] = quad[4 + c];
-            sums[3 + c * 4] = lin[c];
-            sums[4 + c * 4] = lin[3 + c];
+        if !exact {
+            if let Some((quad, lin)) = pyramid.sums(s, &mut cover.lines) {
+                let mut sums = [0.0f64; M];
+                sums[0] = quad[0];
+                for c in 0..3 {
+                    sums[1 + c * 4] = quad[1 + c];
+                    sums[2 + c * 4] = quad[4 + c];
+                    sums[3 + c * 4] = lin[c];
+                    sums[4 + c * 4] = lin[3 + c];
+                }
+                return solve_sums(&sums, s, solve_color, min_alpha, solve_alpha);
+            }
         }
-        solve_sums(&sums, s, solve_color, min_alpha, solve_alpha)
+        evaluate_direct_from_cover(ctx, s, cover, solve_color, min_alpha, solve_alpha)
     }
 }
 
-/// 不建前缀和/金字塔，直接沿图元覆盖像素计算窗口内精确矩和（用于跨类换类型探测）。
-#[allow(clippy::too_many_arguments)]
-fn evaluate_direct(
-    s: &mut Shape,
-    cover: &mut Cover,
+struct RefineCtx<'a> {
     w: usize,
     h: usize,
     y0: usize,
     y1: usize,
-    aa: bool,
-    current: &[f64],
-    target: &[u8],
-    below: &[f64],
-    tr: &[f64],
-    opaque: &[u16],
-    omega: &[f64],
+    current: &'a [f64],
+    target: &'a [u8],
+    below: &'a [f64],
+    tr: &'a [f64],
+    opaque: &'a [u16],
+    omega: &'a [f64],
+}
+
+fn evaluate_direct_from_cover(
+    ctx: &RefineCtx<'_>,
+    s: &mut Shape,
+    cover: &Cover,
+    solve_color: bool,
     min_alpha: i32,
     solve_alpha: bool,
 ) -> f64 {
-    if !cover.compute_in_window(s, w, h, aa, y0, y1) {
-        return f64::INFINITY;
-    }
     let mut sums = [0.0f64; M];
-    for (p, m) in cover.pixels(s, w) {
-        let g = if opaque[p] == 0 { tr[p] } else { 0.0 };
-        let wt = omega[p];
+    for (p, m) in cover.pixels(s, ctx.w) {
+        let g = if ctx.opaque[p] == 0 { ctx.tr[p] } else { 0.0 };
+        let wt = ctx.omega[p];
         let wq = m * m * g * g * wt;
         let wl = m * g * wt;
         sums[0] += wq;
         for c in 0..3 {
-            let b = below[p * 3 + c];
-            let r = current[p * 3 + c] - target[p * 3 + c] as f64;
+            let b = ctx.below[p * 3 + c];
+            let r = ctx.current[p * 3 + c] - ctx.target[p * 3 + c] as f64;
             let o = 1 + c * 4;
             sums[o] += wq * b;
             sums[o + 1] += wq * b * b;
@@ -122,7 +134,22 @@ fn evaluate_direct(
             sums[o + 3] += wl * r * b;
         }
     }
-    solve_sums(&sums, s, true, min_alpha, solve_alpha)
+    solve_sums(&sums, s, solve_color, min_alpha, solve_alpha)
+}
+
+/// 不建前缀和/金字塔，直接沿图元覆盖像素计算窗口内精确矩和（用于跨类换类型探测）。
+fn evaluate_direct(
+    ctx: &RefineCtx<'_>,
+    s: &mut Shape,
+    cover: &mut Cover,
+    aa: bool,
+    min_alpha: i32,
+    solve_alpha: bool,
+) -> f64 {
+    if !cover.compute_in_window(s, ctx.w, ctx.h, aa, ctx.y0, ctx.y1) {
+        return f64::INFINITY;
+    }
+    evaluate_direct_from_cover(ctx, s, cover, true, min_alpha, solve_alpha)
 }
 
 /// 由窗口内的和求最优颜色（与可选最优不透明度）及误差变化量。
@@ -240,7 +267,7 @@ impl Fitter {
         // 换类型：可用类型里的每一种都可以接替当前图元，所以硬边、软边两套数据可能都要
         let kinds = self.kinds().to_vec();
         let any_soft = kinds.iter().any(|k| *k >= 4);
-        let mut pyramid = (any_soft || shapes.iter().any(|s| s.k >= 4)).then(|| SoftPyramid::new(w, h));
+        let mut pyramid = (any_soft || shapes.iter().any(|s| s.k >= 4)).then(|| SoftPyramid::new(w, h, false));
         let mut gains = Vec::with_capacity(shapes.len());
         let stride = (w + 1) * M;
         let mut complete = true;
@@ -279,6 +306,7 @@ impl Fitter {
                 window.y1 = (last + margin).min(h - 1);
                 let rows = window.y1 - window.y0 + 1;
                 let (y0, y1, current, target, below_ref, tr_ref, opaque_ref, omega) = (window.y0, window.y1, &self.current, &self.target, &below, &tr, &opaque, &self.omega);
+                let ctx = RefineCtx { w, h, y0, y1, current, target, below: below_ref, tr: tr_ref, opaque: opaque_ref, omega };
                 let opt_alpha = self.fixed_alpha == 0;
                 let min_alpha = self.min_alpha;
                 let mut has_hard = false;
@@ -317,14 +345,14 @@ impl Fitter {
                     pyr.refresh_region(0, w - 1, a0, a1, pool, |p, cell| {
                         let g = if opaque_ref[p] == 0 { tr_ref[p] } else { 0.0 };
                         let wt = omega[p];
-                        cell[0] = g * g * wt;
+                        cell[0] += g * g * wt;
                         for c in 0..3 {
                             let b = below_ref[p * 3 + c];
                             let r = current[p * 3 + c] - target[p * 3 + c] as f64;
-                            cell[1 + c] = g * g * b * wt;
-                            cell[4 + c] = g * g * b * b * wt;
-                            cell[QUAD + c] = r * g * wt;
-                            cell[QUAD + 3 + c] = r * g * b * wt;
+                            cell[1 + c] += g * g * b * wt;
+                            cell[4 + c] += g * g * b * b * wt;
+                            cell[QUAD + c] += r * g * wt;
+                            cell[QUAD + 3 + c] += r * g * b * wt;
                         }
                     });
                 };
@@ -342,7 +370,7 @@ impl Fitter {
 
                 // 起点：先用原 (a, c) 算保底基准，再尝试按当前上下文重算 (a, c)
                 best.delta = if old.k >= 4 {
-                    window.evaluate_soft(pyramid.as_ref().unwrap(), &mut best, &mut lines, true, false, min_alpha, false)
+                    window.evaluate_soft(pyramid.as_ref().unwrap(), &ctx, &mut best, &mut lines, true, false, min_alpha, false)
                 } else {
                     window.evaluate(&mut best, &mut lines, false, min_alpha, false)
                 };
@@ -352,7 +380,7 @@ impl Fitter {
                 }
                 let mut start = old;
                 start.delta = if old.k >= 4 {
-                    window.evaluate_soft(pyramid.as_ref().unwrap(), &mut start, &mut lines, true, true, min_alpha, opt_alpha)
+                    window.evaluate_soft(pyramid.as_ref().unwrap(), &ctx, &mut start, &mut lines, true, true, min_alpha, opt_alpha)
                 } else {
                     window.evaluate(&mut start, &mut lines, true, min_alpha, opt_alpha)
                 };
@@ -377,14 +405,14 @@ impl Fitter {
                     }
                     v.delta = if k >= 4 {
                         if has_soft {
-                            window.evaluate_soft(pyramid.as_ref().unwrap(), &mut v, &mut lines, true, true, min_alpha, opt_alpha)
+                            window.evaluate_soft(pyramid.as_ref().unwrap(), &ctx, &mut v, &mut lines, true, true, min_alpha, opt_alpha)
                         } else {
-                            evaluate_direct(&mut v, &mut lines, w, h, window.y0, window.y1, false, current, target, below_ref, tr_ref, opaque_ref, omega, min_alpha, opt_alpha)
+                            evaluate_direct(&ctx, &mut v, &mut lines, false, min_alpha, opt_alpha)
                         }
                     } else if has_hard {
                         window.evaluate(&mut v, &mut lines, true, min_alpha, opt_alpha)
                     } else {
-                        evaluate_direct(&mut v, &mut lines, w, h, window.y0, window.y1, aa, current, target, below_ref, tr_ref, opaque_ref, omega, min_alpha, opt_alpha)
+                        evaluate_direct(&ctx, &mut v, &mut lines, aa, min_alpha, opt_alpha)
                     };
                     if v.delta.is_finite() && alt.map_or(true, |a| v.delta < a.delta) {
                         alt = Some(v);
@@ -406,8 +434,9 @@ impl Fitter {
 
                 let win = &window;
                 let pyramid_ref = pyramid.as_ref();
+                let ctx_ref = &ctx;
                 let eval = |s: &mut Shape, lines: &mut Cover, exact: bool| match pyramid_ref {
-                    Some(pyramid) if s.k >= 4 => win.evaluate_soft(pyramid, s, lines, exact, true, min_alpha, opt_alpha),
+                    Some(pyramid) if s.k >= 4 => win.evaluate_soft(pyramid, ctx_ref, s, lines, exact, true, min_alpha, opt_alpha),
                     _ => win.evaluate(s, lines, true, min_alpha, opt_alpha),
                 };
 

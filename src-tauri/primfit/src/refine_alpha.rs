@@ -39,7 +39,7 @@ impl Window {
     /// are confined to the window just like hard ones.
     fn evaluate(
         &self,
-        soft: Option<(&SoftPyramid, bool)>,
+        soft: Option<(&SoftPyramid, &RefineAlphaCtx<'_>, bool)>,
         s: &mut Shape,
         cover: &mut Cover,
         solve_color: bool,
@@ -52,17 +52,22 @@ impl Window {
         }
         let stride = (self.width + 1) * M;
         let mut sums = [0.0; M];
-        if let Some((pyramid, exact)) = soft.filter(|_| s.k >= 4) {
-            let (quad, lin) = pyramid.sums(s, &mut cover.lines, exact);
-            sums[0] = quad[0];
-            for c in 0..3 {
-                sums[1 + c * 4] = quad[1 + c];
-                sums[2 + c * 4] = quad[4 + c];
-                sums[3 + c * 4] = lin[c];
-                sums[4 + c * 4] = lin[3 + c];
+        if let Some((pyramid, ctx, exact)) = soft.filter(|_| s.k >= 4) {
+            if !exact {
+                if let Some((quad, lin)) = pyramid.sums(s, &mut cover.lines) {
+                    sums[0] = quad[0];
+                    for c in 0..3 {
+                        sums[1 + c * 4] = quad[1 + c];
+                        sums[2 + c * 4] = quad[4 + c];
+                        sums[3 + c * 4] = lin[c];
+                        sums[4 + c * 4] = lin[3 + c];
+                    }
+                    sums[13] = lin[6];
+                    sums[14] = quad[7];
+                    return solve_alpha_sums(&sums, s, solve_color, min_alpha, solve_alpha);
+                }
             }
-            sums[13] = lin[6];
-            sums[14] = quad[7];
+            return evaluate_alpha_direct_from_cover(ctx, s, cover, solve_color, min_alpha, solve_alpha);
         } else {
             for sp in &cover.spans {
                 let base = (sp.y - self.y0) * stride;
@@ -94,51 +99,65 @@ impl Window {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_alpha_direct(
-    s: &mut Shape,
-    cover: &mut Cover,
+struct RefineAlphaCtx<'a> {
     w: usize,
     h: usize,
     y0: usize,
     y1: usize,
-    aa: bool,
-    current: &[f64],
-    current_alpha: &[f64],
-    target: &[u8],
-    target_alpha: &[u8],
-    below: &[f64],
-    below_alpha: &[f64],
-    tr: &[f64],
-    opaque: &[usize],
-    omega: &[f64],
+    current: &'a [f64],
+    current_alpha: &'a [f64],
+    target: &'a [u8],
+    target_alpha: &'a [u8],
+    below: &'a [f64],
+    below_alpha: &'a [f64],
+    tr: &'a [f64],
+    opaque: &'a [usize],
+    omega: &'a [f64],
+}
+
+fn evaluate_alpha_direct_from_cover(
+    ctx: &RefineAlphaCtx<'_>,
+    s: &mut Shape,
+    cover: &Cover,
+    solve_color: bool,
     min_alpha: i32,
     solve_alpha: bool,
 ) -> f64 {
-    if !cover.compute_in_window(s, w, h, aa, y0, y1) {
-        return f64::INFINITY;
-    }
     let mut sums = [0.0f64; M];
-    for (p, m) in cover.pixels(s, w) {
-        let g = if opaque[p] == 0 { tr[p] } else { 0.0 };
-        let wt = omega[p];
+    for (p, m) in cover.pixels(s, ctx.w) {
+        let g = if ctx.opaque[p] == 0 { ctx.tr[p] } else { 0.0 };
+        let wt = ctx.omega[p];
         let wq = m * m * g * g * wt;
         let wl = m * g * wt;
         sums[0] += wq;
         for c in 0..3 {
-            let b = below[p * 3 + c];
-            let r = current[p * 3 + c] - target[p * 3 + c] as f64;
+            let b = ctx.below[p * 3 + c];
+            let r = ctx.current[p * 3 + c] - ctx.target[p * 3 + c] as f64;
             let o = 1 + c * 4;
             sums[o] += wq * b;
             sums[o + 1] += wq * b * b;
             sums[o + 2] += wl * r;
             sums[o + 3] += wl * r * b;
         }
-        let remaining = 255.0 - below_alpha[p];
-        sums[13] += (current_alpha[p] - target_alpha[p] as f64) * wl * remaining;
+        let remaining = 255.0 - ctx.below_alpha[p];
+        sums[13] += (ctx.current_alpha[p] - ctx.target_alpha[p] as f64) * wl * remaining;
         sums[14] += wq * remaining * remaining;
     }
-    solve_alpha_sums(&sums, s, true, min_alpha, solve_alpha)
+    solve_alpha_sums(&sums, s, solve_color, min_alpha, solve_alpha)
+}
+
+fn evaluate_alpha_direct(
+    ctx: &RefineAlphaCtx<'_>,
+    s: &mut Shape,
+    cover: &mut Cover,
+    aa: bool,
+    min_alpha: i32,
+    solve_alpha: bool,
+) -> f64 {
+    if !cover.compute_in_window(s, ctx.w, ctx.h, aa, ctx.y0, ctx.y1) {
+        return f64::INFINITY;
+    }
+    evaluate_alpha_direct_from_cover(ctx, s, cover, true, min_alpha, solve_alpha)
 }
 
 fn solve_alpha_sums(sums: &[f64; M], s: &mut Shape, solve_color: bool, min_alpha: i32, solve_alpha: bool) -> f64 {
@@ -325,7 +344,7 @@ impl Fitter {
 
             // Evaluation data for soft shapes; allocated only if the pass has any.
             let mut pyramid =
-                (any_soft || shapes.iter().any(|s| s.k >= 4)).then(|| SoftPyramid::new(w, h));
+                (any_soft || shapes.iter().any(|s| s.k >= 4)).then(|| SoftPyramid::new(w, h, true));
 
             for i in 0..shapes.len() {
                 if stopped() {
@@ -369,6 +388,21 @@ impl Fitter {
                     let (current, current_alpha, target, omega) =
                         (&self.current, &self.current_alpha, &self.target, &self.omega);
                     let (y0, y1) = (window.y0, window.y1);
+                    let ctx = RefineAlphaCtx {
+                        w,
+                        h,
+                        y0,
+                        y1,
+                        current,
+                        current_alpha,
+                        target,
+                        target_alpha,
+                        below: &below,
+                        below_alpha: &below_alpha,
+                        tr: &tr,
+                        opaque: &opaque,
+                        omega,
+                    };
                     let opt_alpha = self.fixed_alpha == 0;
                     let min_alpha = self.min_alpha;
                     let mut has_hard = false;
@@ -418,18 +452,18 @@ impl Fitter {
                             let g = if opaque[p] == 0 { tr[p] } else { 0.0 };
                             let g2 = g * g;
                             let wt = omega[p];
-                            cell[0] = g2 * wt;
+                            cell[0] += g2 * wt;
                             for c in 0..3 {
                                 let b = below[p * 3 + c];
                                 let r = current[p * 3 + c] - target[p * 3 + c] as f64;
-                                cell[1 + c] = g2 * b * wt;
-                                cell[4 + c] = g2 * b * b * wt;
-                                cell[QUAD + c] = r * g * wt;
-                                cell[QUAD + 3 + c] = r * g * b * wt;
+                                cell[1 + c] += g2 * b * wt;
+                                cell[4 + c] += g2 * b * b * wt;
+                                cell[QUAD + c] += r * g * wt;
+                                cell[QUAD + 3 + c] += r * g * b * wt;
                             }
                             let remaining = 255.0 - below_alpha[p];
-                            cell[7] = g2 * remaining * remaining * wt;
-                            cell[QUAD + 6] =
+                            cell[7] += g2 * remaining * remaining * wt;
+                            cell[QUAD + 6] +=
                                 (current_alpha[p] - target_alpha[p] as f64) * g * remaining * wt;
                         });
                     };
@@ -448,7 +482,7 @@ impl Fitter {
                     }
 
                     // Keep the unchanged old color & alpha explicitly as baseline.
-                    let soft_exact_init = pyramid.as_ref().filter(|_| has_soft).map(|p| (p, true));
+                    let soft_exact_init = pyramid.as_ref().filter(|_| has_soft).map(|p| (p, &ctx, true));
                     best.delta = window.evaluate(soft_exact_init, &mut best, &mut lines, false, min_alpha, false);
                     let old_delta = best.delta;
                     let mut start = old;
@@ -471,22 +505,14 @@ impl Fitter {
                         }
                         v.delta = if k >= 4 {
                             if has_soft {
-                                window.evaluate(pyramid.as_ref().map(|p| (p, true)), &mut v, &mut lines, true, min_alpha, opt_alpha)
+                                window.evaluate(pyramid.as_ref().map(|p| (p, &ctx, true)), &mut v, &mut lines, true, min_alpha, opt_alpha)
                             } else {
-                                evaluate_alpha_direct(
-                                    &mut v, &mut lines, w, h, window.y0, window.y1, false,
-                                    current, current_alpha, target, target_alpha, &below, &below_alpha, &tr, &opaque, omega,
-                                    min_alpha, opt_alpha,
-                                )
+                                evaluate_alpha_direct(&ctx, &mut v, &mut lines, false, min_alpha, opt_alpha)
                             }
                         } else if has_hard {
                             window.evaluate(None, &mut v, &mut lines, true, min_alpha, opt_alpha)
                         } else {
-                            evaluate_alpha_direct(
-                                &mut v, &mut lines, w, h, window.y0, window.y1, aa,
-                                current, current_alpha, target, target_alpha, &below, &below_alpha, &tr, &opaque, omega,
-                                min_alpha, opt_alpha,
-                            )
+                            evaluate_alpha_direct(&ctx, &mut v, &mut lines, aa, min_alpha, opt_alpha)
                         };
                         if v.delta.is_finite() && alt.map_or(true, |a| v.delta < a.delta) {
                             alt = Some(v);
@@ -507,7 +533,7 @@ impl Fitter {
                     }
 
                     let soft = pyramid.as_ref();
-                    let (soft_exact, soft_fast) = (soft.map(|p| (p, true)), soft.map(|p| (p, false)));
+                    let (soft_exact, soft_fast) = (soft.map(|p| (p, &ctx, true)), soft.map(|p| (p, &ctx, false)));
                     let single = threads <= 1;
                     let shared: &Fitter = self;
                     let win = &window;
