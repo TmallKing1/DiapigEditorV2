@@ -1,7 +1,7 @@
 <script lang="ts">
   import { isTauri, isWindowMaximized, minimizeWindow, onWindowResized, requestClose, toggleMaximizeWindow } from "./lib/files";
   import { dlg } from "./lib/dialog.svelte";
-  import { importFileFor } from "./lib/fileSession.svelte";
+  import { importDrop, importFileFor } from "./lib/fileSession.svelte";
   import { finishNew, initHomeSession, newDocument, sessionFor } from "./lib/home.svelte";
   import { tsk } from "./lib/task.svelte";
   import { type Page, SUB_PAGES, closeAllSubs, closeSub, nav } from "./lib/nav.svelte";
@@ -230,8 +230,26 @@
     };
   });
 
+  function interactionBlocked() {
+    return ui.ask || newDocument.kind || pathAsk.current || joypad.prompting || joypad.disclaimer || dlg.editingIndex >= 0 || tsk.editingIndex >= 0;
+  }
+
+  function canImportDrop() {
+    return shown === "home" && target === "home" && !interactionBlocked() && !dlg.busy && !tsk.busy;
+  }
+
+  $effect(() => {
+    if (!isTauri) return;
+    const listener = import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
+      getCurrentWebview().onDragDropEvent(({ payload }) => {
+        if (payload.type === "drop") void importDrop(payload.paths, canImportDrop);
+      }),
+    );
+    return () => { void listener.then(off => off()); };
+  });
+
   function onkeydown(e: KeyboardEvent) {
-    if (ui.ask || newDocument.kind || pathAsk.current || joypad.prompting || joypad.disclaimer || dlg.editingIndex >= 0 || tsk.editingIndex >= 0 || e.defaultPrevented) return;
+    if (interactionBlocked() || e.defaultPrevented) return;
     // Esc：从子页面返回上一层（对话框、下拉菜单各自处理并拦下自己的 Esc）
     if (e.key === "Escape" && subOpen && !document.querySelector('[role="dialog"], [role="listbox"]')) {
       e.preventDefault();

@@ -2,14 +2,14 @@
 // 对话（dialog.svelte.ts）和任务链（task.svelte.ts）各有一个会话，共用这里的流程；
 // 文档种类相关的部分（解析、写出、结构体 ID 是否填齐、载入提示）由各自的 SessionSpec 提供。
 // 导入文件或从历史打开时先识别种类，种类不符就交给另一个会话打开并切换主页页签。
-import { FormatError } from "../model/codec";
+import { FormatError, parseDialog } from "../model/codec";
 import { pathKey } from "../model/history";
-import { type FileKind, detectKind } from "../model/taskCodec";
+import { type FileKind, detectKind, parseTaskChain } from "../model/taskCodec";
 import { baseName, fileExists, isTauri, openJson, readTextAt, renameJsonAt, saveJson, writeText } from "./files";
 import { recordFile, renameHistoryFile } from "./history.svelte";
 import { nav } from "./nav.svelte";
 import { settings } from "./settings.svelte";
-import { confirm, toast } from "./ui.svelte";
+import { ask, confirm, toast } from "./ui.svelte";
 
 /** 撤销 / 重做各自最多保留的步数 */
 export const MAX_STEPS = 50;
@@ -318,7 +318,7 @@ function openText(
   name: string,
   path: string,
   fallback: FileKind,
-  opt: { silent?: boolean },
+  opt: { silent?: boolean; discardConfirmed?: boolean },
 ): Promise<boolean> {
   const kind = detectKind(text) ?? fallback;
   const target = sessionOf(kind);
@@ -338,7 +338,7 @@ function openText(
         resolve(false);
       }
     };
-    if (!target.dirty) return run();
+    if (!target.dirty || opt.discardConfirmed) return run();
     confirm({
       title: "放弃未保存的修改？",
       message: `当前${target.spec.noun}有尚未保存的修改，继续后这些修改会丢失。`,
@@ -347,6 +347,62 @@ function openText(
       run,
     });
   });
+}
+
+let readingDrop = false;
+
+/** 拖入时先验证内容，避免无效文件触发保存或放弃修改的提示。 */
+export async function importDrop(paths: string[], available: () => boolean) {
+  if (readingDrop || !available()) return;
+  if (paths.length !== 1 || !/\.json$/i.test(paths[0])) {
+    toast("请拖入一个对话或任务链 JSON 文件", "info");
+    return;
+  }
+  readingDrop = true;
+  try {
+    const path = paths[0];
+    const { text, name } = await readTextAt(path);
+    if (!available()) return;
+    const kind = detectKind(text);
+    if (!kind) throw new FormatError("请选择对话或任务链 JSON 文件");
+    const current = sessionOf(nav.homeTab);
+    const target = sessionOf(kind);
+    const pending = [...new Set([current, target])].filter(s => s.dirty || (s.edit && !s.filePath));
+    if (!pending.length) return await openText(text, name, path, kind, {});
+
+    // 只做格式检查，避免提前触发会话中的旧版转换提示。
+    if (kind === "dialog") parseDialog(text);
+    else parseTaskChain(text);
+    const replacing = pending.includes(target);
+    const nouns = pending.map(s => s.spec.noun).join("和");
+    const saveAndImport = async () => {
+      for (const s of pending) {
+        nav.homeTab = s.spec.kind;
+        if (!(await s.saveFile()) || s.dirty) return;
+        // 保存或另存为刚好写到拖入路径时，不能再用保存前的内容覆盖编辑区。
+        if (pathKey(s.filePath) === pathKey(path)) return;
+      }
+      if (!target.dirty && available()) await openText(text, name, path, kind, {});
+    };
+    ask({
+      title: "保存后导入？",
+      message: `${nouns}尚未保存。导入「${name}」${replacing ? "会替换当前" + target.spec.noun : "会保留当前" + current.spec.noun}。`,
+      width: 500,
+      actions: [
+        { label: pending.length > 1 ? "全部保存并导入" : "保存并导入", style: "accent", focus: true, run: saveAndImport },
+        {
+          label: replacing ? "放弃修改并导入" : "直接导入",
+          style: replacing ? "danger" : undefined,
+          run: () => void openText(text, name, path, kind, { discardConfirmed: true }),
+        },
+        { label: "取消" },
+      ],
+    });
+  } catch (e) {
+    toast(loadError(e), "error");
+  } finally {
+    readingDrop = false;
+  }
 }
 
 /** 导入文件：弹出系统的打开对话框；按文件种类打开到对应页签 */
