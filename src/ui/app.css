@@ -354,6 +354,7 @@ textarea,
   position: fixed;
   z-index: 50;
   width: max-content;
+  max-width: calc(100vw - 16px);
   padding: var(--s2) var(--s3);
   border: 1px solid var(--theme-light);
   border-radius: var(--r-card);
@@ -364,6 +365,7 @@ textarea,
   font-weight: 400;
   line-height: 1.6;
   white-space: pre-line;
+  overflow-wrap: anywhere;
   pointer-events: none;
 }
 .hint {

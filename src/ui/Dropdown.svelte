@@ -297,7 +297,7 @@
 {/if}
 
 {#if tipPos}
-  <div use:portal class="tip-bubble" role="tooltip" style:left="{tipPos.x}px" style:top="{tipPos.y}px" style:max-width="{TIP_W}px" in:tipIn out:tipOut>
+  <div use:portal class="tip-bubble" role="tooltip" style:left="{tipPos.x}px" style:top="{tipPos.y}px" style:max-width="min({TIP_W}px, calc(100vw - {MARGIN * 2}px))" in:tipIn out:tipOut>
     {tip}
   </div>
 {/if}

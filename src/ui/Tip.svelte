@@ -56,7 +56,7 @@
 </button>
 
 {#if pos}
-  <div id={tipId} bind:this={bubble} class="tip-bubble" role="tooltip" style:left="{pos.x}px" style:top="{pos.y}px" style:max-width="{WIDTH}px" in:tipIn out:tipOut>
+  <div id={tipId} bind:this={bubble} class="tip-bubble" role="tooltip" style:left="{pos.x}px" style:top="{pos.y}px" style:max-width="min({WIDTH}px, calc(100vw - 16px))" in:tipIn out:tipOut>
     {text}
   </div>
 {/if}

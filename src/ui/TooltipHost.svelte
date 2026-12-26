@@ -105,7 +105,7 @@
 {#if tip && pos}
   <div
     class="tip-bubble"
-    style:max-width="{MAX_W}px"
+    style:max-width="min({MAX_W}px, calc(100vw - {MARGIN * 2}px))"
     role="tooltip"
     bind:this={bubble}
     style:left="{pos.x}px"

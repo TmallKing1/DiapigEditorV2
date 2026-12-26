@@ -166,7 +166,7 @@
     right: calc(100% + var(--s3));
     top: 50%;
     width: max-content;
-    max-width: 280px;
+    max-width: min(280px, calc(100vw - var(--fab-size) - var(--s5) - var(--s3) - var(--s2)));
     padding: var(--s2) var(--s3);
     border: 1px solid var(--theme-light);
     border-radius: var(--r-card);
@@ -176,6 +176,7 @@
     font-size: 12.5px;
     line-height: 1.6;
     white-space: pre-line;
+    overflow-wrap: anywhere;
     pointer-events: none;
     opacity: 0;
     transform: translate(6px, -50%);
